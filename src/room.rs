@@ -17,7 +17,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -37,6 +37,7 @@ use crate::{
     db::{Deleted, Page, StoredMessage},
     files::{FileInfo, PendingFile},
     is_valid_room_name,
+    spam::ChatLimiter,
     storage::Storage,
     throttle::ClientIp,
     turn,
@@ -66,6 +67,7 @@ pub struct Rooms {
     next_id: AtomicU64,
     storage: Arc<Storage>,
     max_message_chars: usize,
+    limiter: ChatLimiter,
 }
 
 #[derive(Default)]
@@ -81,6 +83,8 @@ struct Member {
     /// Whether this member is currently sharing their screen.
     sharing: bool,
     voice: Voice,
+    /// Their address, for the chat rate limit.
+    ip: IpAddr,
     /// Files they uploaded that wait to be sent with a message, by id.
     pending: HashMap<String, PendingFile>,
     tx: mpsc::Sender<Utf8Bytes>,
@@ -182,6 +186,16 @@ enum ServerMsg<'a> {
         from: MemberId,
         data: &'a serde_json::Value,
     },
+    /// My chat message was not sent; the browser gives it back to me to
+    /// edit or send again.
+    Rejected {
+        reason: &'a str,
+        /// When the rate limit was hit: when to try again.
+        retry_after_ms: Option<u64>,
+        /// Whether its files are still waiting on the server (they can be
+        /// sent with the next try).
+        files_kept: bool,
+    },
     Error {
         message: &'a str,
     },
@@ -264,12 +278,13 @@ impl Member {
 }
 
 impl Rooms {
-    pub fn new(storage: Arc<Storage>, max_message_chars: usize) -> Rooms {
+    pub fn new(storage: Arc<Storage>, max_message_chars: usize, limiter: ChatLimiter) -> Rooms {
         Rooms {
             rooms: Mutex::default(),
             next_id: AtomicU64::new(0),
             storage,
             max_message_chars,
+            limiter,
         }
     }
 
@@ -308,6 +323,7 @@ impl Rooms {
             token: token.clone(),
             sharing: false,
             voice: Voice::default(),
+            ip,
             pending: HashMap::new(),
             tx,
         };
@@ -416,6 +432,16 @@ impl Rooms {
                 m.send(me.id, encode(&ServerMsg::Error { message }));
             }
         };
+        let reject = |room: &Room, reason: &str, retry_after_ms: Option<u64>, files_kept: bool| {
+            if let Some(m) = room.members.get(&me.id) {
+                let msg = ServerMsg::Rejected {
+                    reason,
+                    retry_after_ms,
+                    files_kept,
+                };
+                m.send(me.id, encode(&msg));
+            }
+        };
 
         let msg: ClientMsg = match serde_json::from_str(raw) {
             Ok(msg) => msg,
@@ -429,20 +455,33 @@ impl Rooms {
                     return;
                 }
                 if text.chars().count() > self.max_message_chars {
-                    return reply_error(room, "message too long");
+                    return reject(room, "the message is too long", None, true);
                 }
                 if files.len() > MAX_FILES_PER_MESSAGE {
-                    return reply_error(room, "too many files in one message");
+                    return reject(room, "too many files in one message", None, true);
                 }
-                let Some(member) = room.members.get_mut(&me.id) else {
+                let Some(member) = room.members.get(&me.id) else {
                     return;
                 };
                 let unique: HashSet<&String> = files.iter().collect();
                 if unique.len() != files.len()
                     || !files.iter().all(|id| member.pending.contains_key(id))
                 {
-                    return reply_error(room, "a file of the message is missing; attach it again");
+                    return reject(room, "a file of the message is missing", None, false);
                 }
+                if let Err(wait) = self.limiter.check(member.ip, Instant::now()) {
+                    let wait_ms = wait.as_millis() as u64;
+                    tracing::debug!(room = room_name, member = me.id, ip = %member.ip, wait_ms, "message refused: rate limit");
+                    return reject(
+                        room,
+                        "you are sending messages too fast",
+                        Some(wait_ms),
+                        true,
+                    );
+                }
+                let Some(member) = room.members.get_mut(&me.id) else {
+                    return;
+                };
                 let attached: Vec<PendingFile> = files
                     .iter()
                     .filter_map(|id| member.pending.remove(id))
@@ -457,7 +496,7 @@ impl Rooms {
                             for file in attached {
                                 member.pending.insert(file.info.id.clone(), file);
                             }
-                            return reply_error(room, "could not save the message");
+                            return reject(room, "the server could not save it", None, true);
                         }
                     };
                 for file in attached {

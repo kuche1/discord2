@@ -123,6 +123,21 @@ in the address. Letters, digits, "-" and "_", up to 64 characters."#,
     },
     Setting {
         section: "chat",
+        key: "rate_limit_messages",
+        default: "10",
+        about: "Spam limit: most messages one client (IP address) may send in a row,
+after which it may send one per rate_limit_seconds / rate_limit_messages
+seconds on average; faster messages are refused and given back to the
+sender. Shared by everyone on the same IP address. 0 = no limit.",
+    },
+    Setting {
+        section: "chat",
+        key: "rate_limit_seconds",
+        default: "10",
+        about: "See rate_limit_messages. Must be at least 1.",
+    },
+    Setting {
+        section: "chat",
         key: "keep_days",
         default: "365",
         about: "Messages older than this many days are deleted, together with the
@@ -375,6 +390,8 @@ pub struct RoomsConfig {
 #[serde(deny_unknown_fields)]
 pub struct ChatConfig {
     pub max_message_chars: usize,
+    pub rate_limit_messages: u32,
+    pub rate_limit_seconds: u32,
     pub keep_days: u64,
     pub max_total_size_mb: u64,
 }
@@ -626,6 +643,9 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
     }
     if !(1..=100_000).contains(&config.chat.max_message_chars) {
         return Err("chat.max_message_chars must be between 1 and 100000".into());
+    }
+    if config.chat.rate_limit_seconds < 1 {
+        return Err("chat.rate_limit_seconds must be at least 1".into());
     }
     if config.uploads.max_file_size_mb == 0 {
         return Err("uploads.max_file_size_mb must be at least 1".into());

@@ -95,6 +95,7 @@ function handle(msg) {
       screenOnWelcome(...iceServersFrom(msg));
       voiceOnWelcome();
       attachmentsOnWelcome();
+      unconfirmed.length = 0;
       loadingOlder = false;
       if (oldestMessageId === null) {
         // Nothing shown yet: this is the start of the visible history.
@@ -156,7 +157,11 @@ function handle(msg) {
       else screenOnSignal(msg.from, msg.data);
       break;
     case "message":
+      if (msg.author_member === myId) unconfirmed.shift();
       addMessage(msg.message, msg.author_member);
+      break;
+    case "rejected":
+      giveBack(unconfirmed.shift(), msg);
       break;
     case "deleted":
       // Removed by the server's storage cleanup.
@@ -405,6 +410,8 @@ const attachmentsEl = $("attachments");
 /** { name, el, status, xhr (while uploading), id (once uploaded), removed } */
 const attachments = [];
 let sendQueued = false; // Enter was pressed while files were still uploading
+/** Sent messages the server has not answered yet, oldest first: { text, files }. */
+const unconfirmed = [];
 
 $("composer").onsubmit = (e) => {
   e.preventDefault();
@@ -430,10 +437,39 @@ function sendMessage() {
   const text = input.value.trim();
   const files = attachments.map((a) => a.id);
   if ((text || files.length > 0) && send({ type: "chat", text, files })) {
+    unconfirmed.push({ text, files: attachments.map(({ id, name, size }) => ({ id, name, size })) });
     input.value = "";
     for (const a of [...attachments]) removeAttachment(a, false);
   }
   updateAttachments();
+}
+
+/** Puts a message the server refused back into the composer. */
+function giveBack(sent, { reason, retry_after_ms, files_kept }) {
+  if (retry_after_ms != null) {
+    addSystemLine(`Not sent: ${reason}. Try again in ${Math.ceil(retry_after_ms / 1000)} s.`);
+  } else {
+    addSystemLine(`Not sent: ${reason}.`);
+  }
+  if (!sent) return;
+  if (sent.text) input.value = input.value ? `${sent.text} ${input.value}` : sent.text;
+  if (files_kept) {
+    sent.files.forEach((f, i) => {
+      const a = addAttachment(f.name);
+      a.id = f.id;
+      a.size = f.size;
+      a.status.textContent = formatSize(f.size);
+      a.el.classList.add("ready");
+      // Back in front of anything attached since.
+      attachmentsEl.insertBefore(a.el, attachmentsEl.children[i]);
+      attachments.splice(attachments.indexOf(a), 1);
+      attachments.splice(i, 0, a);
+    });
+  } else if (sent.files.length > 0) {
+    addSystemLine("Its files are gone: attach them again.");
+  }
+  updateAttachments();
+  input.focus();
 }
 
 /** Shows or hides the chips, and sends a waiting message once it can. */
@@ -537,6 +573,7 @@ function uploadAttachment(a, file) {
     if (xhr.status !== 200) return attachmentFailed(a, xhr.responseText || `error ${xhr.status}`);
     a.xhr = null;
     a.id = JSON.parse(xhr.responseText).id;
+    a.size = file.size;
     a.status.textContent = formatSize(file.size);
     a.el.classList.add("ready");
     updateAttachments();

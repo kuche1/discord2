@@ -2,6 +2,7 @@ mod config;
 mod db;
 mod files;
 mod room;
+mod spam;
 mod storage;
 mod stun;
 mod throttle;
@@ -179,7 +180,14 @@ async fn main() -> ExitCode {
     }
 
     let state = Arc::new(AppState {
-        rooms: room::Rooms::new(storage.clone(), config.chat.max_message_chars),
+        rooms: room::Rooms::new(
+            storage.clone(),
+            config.chat.max_message_chars,
+            spam::ChatLimiter::new(
+                config.chat.rate_limit_messages,
+                config.chat.rate_limit_seconds,
+            ),
+        ),
         storage,
         db,
         upload_dir,
