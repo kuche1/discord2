@@ -1,4 +1,6 @@
-use std::net::SocketAddr;
+mod room;
+
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Router,
@@ -35,9 +37,12 @@ async fn main() {
         .route("/r/{room}", get(room_page))
         // A bare /r/ has no room name; send the user back to the landing page.
         .route("/r/", get(|| async { Redirect::to("/") }))
+        // Live connection for chat and presence.
+        .route("/api/rooms/{room}/ws", get(room::ws_handler))
         // CSS, JS and other assets.
         .nest_service("/static", ServeDir::new(STATIC_DIR))
-        .layer(TraceLayer::new_for_http());
+        .layer(TraceLayer::new_for_http())
+        .with_state(Arc::new(room::AppState::default()));
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     tracing::info!("listening on http://{addr}");

@@ -10,28 +10,33 @@
   <header>
     <a href="/" class="logo">discord2</a>
     <span id="room-title"></span>
+    <span id="status"></span>
+    <button id="change-name" class="secondary">Change name</button>
     <button id="copy-link">Copy invite link</button>
   </header>
 
-  <main>
-    <p class="placeholder">Chat, files and screen sharing will appear here in the next steps.</p>
-  </main>
+  <div class="layout">
+    <main>
+      <ol id="messages"></ol>
+      <form id="composer">
+        <input id="message-input" placeholder="Message" autocomplete="off" maxlength="2000">
+      </form>
+    </main>
+    <aside>
+      <h2>Online — <span id="member-count">0</span></h2>
+      <ul id="members"></ul>
+    </aside>
+  </div>
 
-  <script>
-    const room = decodeURIComponent(location.pathname.split("/")[2] || "");
-    document.getElementById("room-title").textContent = "#" + room;
-    document.title = "#" + room + " · discord2";
+  <dialog id="name-dialog">
+    <form id="name-form" method="dialog">
+      <h2>Pick a name</h2>
+      <p>This is how others will see you.</p>
+      <input id="name-input" maxlength="32" required autofocus>
+      <button type="submit">Join</button>
+    </form>
+  </dialog>
 
-    document.getElementById("copy-link").onclick = async (e) => {
-      try {
-        await navigator.clipboard.writeText(location.href);
-        e.target.textContent = "Copied!";
-      } catch {
-        // The clipboard API needs HTTPS or localhost; fall back to a prompt.
-        prompt("Copy this link:", location.href);
-      }
-      setTimeout(() => (e.target.textContent = "Copy invite link"), 1500);
-    };
-  </script>
+  <script src="/static/room.js"></script>
 </body>
 </html>
