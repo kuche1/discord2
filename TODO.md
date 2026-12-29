@@ -10,3 +10,4 @@
 - security: client solves hashes (proof of work) before joining/sending/uploading
 - implement our own STUN server
 - implement our own TURN server (fallback for screen sharing when direct connections fail)
+- screen audio sharing (system audio where supported, no voice processing, tell the user when there's no sound)
