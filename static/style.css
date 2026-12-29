@@ -54,7 +54,10 @@ body.room header {
   border-bottom: 1px solid #111;
 }
 .logo { color: var(--text); font-weight: bold; text-decoration: none; }
-#room-title { flex: 1; color: var(--muted); }
+#room-title { color: var(--muted); }
+.header-group { display: flex; gap: 8px; }
+.header-group.call { margin-left: 12px; }
+.header-group.rest { margin-left: auto; }
 /* The joining screen (see showJoining in room.js). */
 #joining {
   position: fixed;

@@ -19,13 +19,18 @@
   <header>
     <a href="/" class="logo">discord2</a>
     <span id="room-title"></span>
-    <button id="change-room" class="secondary">Change room</button>
-    <button id="create-room" class="secondary">Create room</button>
-    <button id="voice">Join voice</button>
-    <button id="mute" class="secondary" hidden>Mute</button>
-    <button id="share-screen">Share screen</button>
-    <button id="change-name" class="secondary">Change name</button>
-    <button id="copy-link" class="secondary">Copy invite link</button>
+    <!-- The call, apart from the rest. -->
+    <div class="header-group call">
+      <button id="voice">Join voice</button>
+      <button id="mute" class="secondary" hidden>Mute</button>
+      <button id="share-screen">Share screen</button>
+    </div>
+    <div class="header-group rest">
+      <button id="change-room" class="secondary">Change room</button>
+      <button id="create-room" class="secondary">Create room</button>
+      <button id="change-name" class="secondary">Change name</button>
+      <button id="copy-link" class="secondary">Copy invite link</button>
+    </div>
   </header>
 
   <div class="layout">
