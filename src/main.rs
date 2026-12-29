@@ -1,3 +1,4 @@
+mod challenge;
 mod config;
 mod db;
 mod files;
@@ -35,6 +36,8 @@ pub struct AppState {
     pub stun_servers: Vec<String>,
     /// Port of the built-in STUN server, if it runs.
     pub stun_port: Option<u16>,
+    /// Proof of work for joining and uploading, if required.
+    pub challenges: Option<Arc<challenge::Challenges>>,
     /// The built-in TURN server, if it runs.
     pub turn: Option<Arc<turn::Turn>>,
 }
@@ -183,7 +186,7 @@ async fn main() -> ExitCode {
         rooms: room::Rooms::new(
             storage.clone(),
             config.chat.max_message_chars,
-            spam::ChatLimiter::new(
+            spam::RateLimiter::new(
                 config.chat.rate_limit_messages,
                 config.chat.rate_limit_seconds,
             ),
@@ -194,6 +197,14 @@ async fn main() -> ExitCode {
         max_upload_bytes: config.uploads.max_file_size_mb * MIB,
         stun_servers: config.webrtc.stun_servers.clone(),
         stun_port: config.stun.enabled.then_some(config.stun.bind.port()),
+        challenges: config.challenge.enabled.then(|| {
+            Arc::new(challenge::Challenges::new(challenge::Settings {
+                memory_kib: config.challenge.memory_kib,
+                join_attempts: config.challenge.join_attempts,
+                upload_attempts: config.challenge.upload_attempts,
+                upload_attempts_per_mb: config.challenge.upload_attempts_per_mb,
+            }))
+        }),
         turn,
     });
     // Deletes old messages and files, now and then every minute.
@@ -220,6 +231,8 @@ async fn main() -> ExitCode {
             "/api/rooms/{room}/files",
             post(files::upload).layer(DefaultBodyLimit::max(upload_body_limit)),
         )
+        // The puzzle to solve before an upload.
+        .route("/api/rooms/{room}/challenge", post(files::upload_challenge))
         .route("/files/{id}/{name}", get(files::download))
         // CSS, JS and other assets.
         // Browsers check for a newer version on every load (a quick "not

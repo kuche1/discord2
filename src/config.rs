@@ -189,6 +189,46 @@ the oldest messages or files start being deleted...",
 storage.cleanup_start_percent.",
     },
     Setting {
+        section: "challenge",
+        key: "enabled",
+        default: "true",
+        about: "Make browsers solve a puzzle (proof of work) before joining a room
+and before each upload, so automating either takes real computing
+power. A laptop takes a few seconds; the server checks an answer in
+about a millisecond.",
+    },
+    Setting {
+        section: "challenge",
+        key: "memory_kib",
+        default: "4096",
+        about: "Memory per attempt at the puzzle, in KiB. More takes away more of a
+graphics card's advantage over a laptop, but makes each attempt (and
+the server's check) slower: about 2 ms in a browser and 1 ms on the
+server per 4096. Between 64 and 262144.",
+    },
+    Setting {
+        section: "challenge",
+        key: "join_attempts",
+        default: "4000",
+        about: "How many attempts joining a room takes on average. Browsers use up
+to 8 processor cores: at memory_kib = 4096, 4000 attempts take about
+2 seconds on a 4 core laptop (it varies from try to try).",
+    },
+    Setting {
+        section: "challenge",
+        key: "upload_attempts",
+        default: "1000",
+        about: "How many attempts each upload takes on average, plus
+upload_attempts_per_mb for each MiB of the file.",
+    },
+    Setting {
+        section: "challenge",
+        key: "upload_attempts_per_mb",
+        default: "100",
+        about: "See upload_attempts. With the defaults, a 100 MiB file takes about
+11000 attempts (about 6 seconds on a 4 core laptop).",
+    },
+    Setting {
         section: "webrtc",
         key: "stun_servers",
         default: "[]",
@@ -320,10 +360,21 @@ pub struct Config {
     pub chat: ChatConfig,
     pub uploads: UploadsConfig,
     pub storage: StorageConfig,
+    pub challenge: ChallengeConfig,
     pub webrtc: WebrtcConfig,
     pub stun: StunConfig,
     pub turn: TurnConfig,
     pub log: LogConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChallengeConfig {
+    pub enabled: bool,
+    pub memory_kib: u32,
+    pub join_attempts: u64,
+    pub upload_attempts: u64,
+    pub upload_attempts_per_mb: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -634,6 +685,15 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
     }
     if turn.max_allocations_per_client == 0 {
         return Err("turn.max_allocations_per_client must be at least 1".into());
+    }
+    let challenge = &config.challenge;
+    if !(64..=262_144).contains(&challenge.memory_kib) {
+        return Err("challenge.memory_kib must be between 64 and 262144".into());
+    }
+    if challenge.join_attempts == 0 || challenge.upload_attempts == 0 {
+        return Err(
+            "challenge.join_attempts and challenge.upload_attempts must be at least 1".into(),
+        );
     }
     if !crate::is_valid_room_name(&config.rooms.default) {
         return Err(format!(

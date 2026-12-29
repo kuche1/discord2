@@ -22,13 +22,15 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::{
-    AppState, is_valid_room_name,
+    AppState,
+    challenge::Purpose,
+    is_valid_room_name,
     storage::{Reservation, StorageFull},
     throttle::ClientIp,
 };
@@ -110,6 +112,25 @@ pub async fn upload(
         return (StatusCode::FORBIDDEN, "you are not connected to this room").into_response();
     };
 
+    // The solved puzzle for this upload says how big the file may be.
+    let mut allowed_bytes = state.max_upload_bytes;
+    if let Some(challenges) = &state.challenges {
+        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let (Some(challenge), Some(nonce)) = (
+            header("x-challenge"),
+            header("x-nonce").and_then(|n| n.parse::<u64>().ok()),
+        ) else {
+            return (StatusCode::FORBIDDEN, "missing the answer to the challenge").into_response();
+        };
+        match challenges.check(challenge, nonce, ip).await {
+            Ok(Purpose::Upload(bytes)) => allowed_bytes = allowed_bytes.min(bytes),
+            Ok(Purpose::Join) => {
+                return (StatusCode::FORBIDDEN, "wrong challenge").into_response();
+            }
+            Err(reason) => return (StatusCode::FORBIDDEN, reason).into_response(),
+        }
+    }
+
     // Reserve space before receiving anything, so uploads can never take
     // more than the storage limit, even several at once. The request size
     // is a little more than the file's (multipart headers).
@@ -142,7 +163,7 @@ pub async fn upload(
     let id = uuid::Uuid::new_v4().simple().to_string();
     let data_path = state.upload_dir.join(&id);
 
-    let size = match save_field(&mut field, &data_path, max_bytes).await {
+    let size = match save_field(&mut field, &data_path, max_bytes.min(allowed_bytes)).await {
         Ok(size) if size > 0 => size,
         result => {
             let _ = tokio::fs::remove_file(&data_path).await;
@@ -172,6 +193,37 @@ pub async fn upload(
     }
     tracing::info!(room, member = uploader.id, %ip, file = info.id, size, name = %info.name, "uploaded");
     Json(info).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ChallengeRequest {
+    /// Size of the file to upload, in bytes.
+    size: u64,
+}
+
+/// `POST /api/rooms/{room}/challenge`: the puzzle to solve before
+/// uploading a file of `size` bytes, or null if none is needed.
+pub async fn upload_challenge(
+    State(state): State<Arc<AppState>>,
+    Path(room): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<ChallengeRequest>,
+) -> Response {
+    let token = headers
+        .get("x-member-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if state.rooms.member_by_token(&room, token).is_none() {
+        return (StatusCode::FORBIDDEN, "you are not connected to this room").into_response();
+    }
+    if request.size > state.max_upload_bytes {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "file is too large").into_response();
+    }
+    let challenge = state
+        .challenges
+        .as_ref()
+        .map(|c| c.issue(Purpose::Upload(request.size)));
+    Json(challenge).into_response()
 }
 
 /// An uploaded file waiting to be sent with a message. It keeps its space

@@ -1,4 +1,5 @@
-//! Limits how fast each client (IP address) may send chat messages.
+//! Limits how often each client (IP address) may do something, such as
+//! sending a chat message.
 //!
 //! A token bucket per client: it holds up to `messages` tokens, refills at
 //! `messages` per `seconds`, and each message takes one. So a client can
@@ -16,7 +17,7 @@ use std::{
 /// many, so the table doesn't grow forever.
 const PRUNE_AT: usize = 4096;
 
-pub struct ChatLimiter {
+pub struct RateLimiter {
     /// None: no limit.
     limit: Option<Limit>,
     clients: Mutex<HashMap<IpAddr, Bucket>>,
@@ -34,14 +35,14 @@ struct Bucket {
     updated: Instant,
 }
 
-impl ChatLimiter {
+impl RateLimiter {
     /// `messages` per `seconds`; 0 messages means no limit.
-    pub fn new(messages: u32, seconds: u32) -> ChatLimiter {
+    pub fn new(messages: u32, seconds: u32) -> RateLimiter {
         let limit = (messages > 0).then(|| Limit {
             capacity: messages as f64,
             rate: messages as f64 / seconds.max(1) as f64,
         });
-        ChatLimiter {
+        RateLimiter {
             limit,
             clients: Mutex::default(),
         }
@@ -85,7 +86,7 @@ mod tests {
 
     #[test]
     fn allows_a_burst_then_the_average_rate() {
-        let limiter = ChatLimiter::new(3, 6); // one every 2 s after the burst
+        let limiter = RateLimiter::new(3, 6); // one every 2 s after the burst
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
         let other: IpAddr = "10.0.0.2".parse().unwrap();
         let t = Instant::now();
@@ -112,7 +113,7 @@ mod tests {
 
     #[test]
     fn zero_means_no_limit() {
-        let limiter = ChatLimiter::new(0, 10);
+        let limiter = RateLimiter::new(0, 10);
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
         for _ in 0..1000 {
             assert!(limiter.check(ip, Instant::now()).is_ok());

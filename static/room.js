@@ -12,6 +12,9 @@ let nickname = localStorage.getItem("nickname") || "";
 let ws = null;
 let myId = null;
 let myToken = null;        // secret for uploads, given by the server on join
+let joined = false;        // welcomed into the room on the current connection
+let notLetIn = null;       // why the server refused the current connection
+let connection = null;     // aborts work for the current connection when it ends
 let maxUploadBytes = 0;
 let lastMessageId = 0;     // newest stored message shown, to skip repeats after a reconnect
 let oldestMessageId = null; // oldest stored message shown, for loading older ones
@@ -54,6 +57,11 @@ function connect() {
     ws.close();
   }
 
+  joined = false;
+  notLetIn = null;
+  connection?.abort();
+  connection = new AbortController();
+
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const url = `${proto}//${location.host}/api/rooms/${encodeURIComponent(room)}/ws` +
               `?name=${encodeURIComponent(nickname)}`;
@@ -61,21 +69,27 @@ function connect() {
   const socket = new WebSocket(url);
   ws = socket;
 
-  socket.onopen = () => setStatus("");
   socket.onmessage = (e) => handle(JSON.parse(e.data));
   socket.onclose = () => {
     if (ws !== socket) return;
-    setStatus("Disconnected, reconnecting…");
+    joined = false;
+    connection.abort();
     members.clear();
     renderMembers();
     screenOnDisconnect();
     voiceOnDisconnect();
-    reconnectTimer = setTimeout(connect, 2000);
+    if (notLetIn) {
+      setStatus(`Not let in: ${notLetIn}. Trying again in 30 s…`);
+      reconnectTimer = setTimeout(connect, 30000);
+    } else {
+      setStatus("Disconnected, reconnecting…");
+      reconnectTimer = setTimeout(connect, 2000);
+    }
   };
 }
 
 function send(msg) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  if (joined && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
     return true;
   }
@@ -84,7 +98,28 @@ function send(msg) {
 
 function handle(msg) {
   switch (msg.type) {
+    case "challenge": {
+      // Proves this is a person's browser and not a script opening
+      // connections in bulk (see pow.js).
+      const socket = ws;
+      setStatus("Checking your browser…");
+      solveChallenge(msg, (p) => setStatus(`Checking your browser… ${p}%`), connection.signal)
+        .then((nonce) => {
+          if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+          socket.send(JSON.stringify({ type: "proof", nonce }));
+          setStatus("Joining…");
+        })
+        .catch((e) => {
+          if (e.name !== "AbortError") setStatus(`Could not check your browser: ${e.message}`);
+        });
+      break;
+    }
+    case "refused":
+      notLetIn = msg.reason;
+      break;
     case "welcome":
+      joined = true;
+      setStatus("");
       myId = msg.you.id;
       myToken = msg.token;
       maxUploadBytes = msg.max_upload_bytes;
@@ -511,6 +546,7 @@ function removeAttachment(a, discard) {
   a.el.remove();
   if (a.xhr) a.xhr.abort();
   else if (a.id && discard) send({ type: "discard", file: a.id });
+  a.abort?.abort(); // stops solving its puzzle
   updateAttachments();
 }
 
@@ -525,7 +561,7 @@ function attachmentFailed(a, reason) {
 /** Whether another file of `size` bytes may be attached; says why not. */
 function canAttach(name, size) {
   let reason = null;
-  if (!myToken || !ws || ws.readyState !== WebSocket.OPEN) reason = "not connected";
+  if (!joined) reason = "not connected";
   else if (size === 0) reason = "the file is empty";
   else if (maxUploadBytes && size > maxUploadBytes) {
     reason = `it is ${formatSize(size)}, the limit is ${formatSize(maxUploadBytes)}`;
@@ -556,7 +592,31 @@ function attachFiles(files) {
   for (const file of files) attachFile(file);
 }
 
-function uploadAttachment(a, file) {
+async function uploadAttachment(a, file) {
+  // First the puzzle for this upload (it takes longer for bigger files).
+  const headers = { "X-Member-Token": myToken };
+  a.abort = new AbortController();
+  a.status.textContent = "checking…";
+  try {
+    const response = await fetch(`/api/rooms/${encodeURIComponent(room)}/challenge`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ size: file.size }),
+      signal: a.abort.signal,
+    });
+    if (!response.ok) throw new Error((await response.text()) || `error ${response.status}`);
+    const challenge = await response.json(); // null when the server asks for none
+    if (challenge) {
+      const onProgress = (p) => { a.status.textContent = `checking ${p}%`; };
+      headers["X-Nonce"] = await solveChallenge(challenge, onProgress, a.abort.signal);
+      headers["X-Challenge"] = challenge.challenge;
+    }
+  } catch (e) {
+    if (!a.removed) attachmentFailed(a, e.message);
+    return;
+  }
+  if (a.removed) return;
+
   const form = new FormData();
   form.append("file", file);
 
@@ -564,7 +624,7 @@ function uploadAttachment(a, file) {
   const xhr = new XMLHttpRequest();
   a.xhr = xhr;
   xhr.open("POST", `/api/rooms/${encodeURIComponent(room)}/files`);
-  xhr.setRequestHeader("X-Member-Token", myToken);
+  for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
   xhr.upload.onprogress = (e) => {
     if (e.lengthComputable) a.status.textContent = `${Math.floor((e.loaded / e.total) * 100)}%`;
   };

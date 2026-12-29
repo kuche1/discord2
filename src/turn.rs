@@ -156,7 +156,7 @@ struct Auth {
     relay_ip: Ipv4Addr,
 }
 
-fn random_bytes<const N: usize>() -> [u8; N] {
+pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     for chunk in out.chunks_mut(16) {
         chunk.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..chunk.len()]);
@@ -168,7 +168,7 @@ fn random_token() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -740,7 +740,7 @@ fn peer_allowed(peer: IpAddr, relay: IpAddr) -> bool {
     !special && scope(peer) >= scope(relay)
 }
 
-fn unix_secs() -> u64 {
+pub fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())

@@ -34,10 +34,11 @@ use tokio::sync::mpsc;
 
 use crate::{
     AppState,
+    challenge::{Challenge, Challenges, JOIN_ANSWER_TIMEOUT, Purpose},
     db::{Deleted, Page, StoredMessage},
     files::{FileInfo, PendingFile},
     is_valid_room_name,
-    spam::ChatLimiter,
+    spam::RateLimiter,
     storage::Storage,
     throttle::ClientIp,
     turn,
@@ -67,7 +68,7 @@ pub struct Rooms {
     next_id: AtomicU64,
     storage: Arc<Storage>,
     max_message_chars: usize,
-    limiter: ChatLimiter,
+    limiter: RateLimiter,
 }
 
 #[derive(Default)]
@@ -196,9 +197,26 @@ enum ServerMsg<'a> {
         /// sent with the next try).
         files_kept: bool,
     },
+    /// Solve this before joining (see `challenge.rs`).
+    Challenge {
+        #[serde(flatten)]
+        challenge: &'a Challenge,
+    },
+    /// Not let in; the connection closes.
+    Refused {
+        reason: &'a str,
+    },
     Error {
         message: &'a str,
     },
+}
+
+/// The answer to the join challenge: the nonce, as a string because
+/// JavaScript numbers can't hold every u64.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename = "proof")]
+struct Proof {
+    nonce: String,
 }
 
 /// Messages browsers send to the server.
@@ -278,7 +296,7 @@ impl Member {
 }
 
 impl Rooms {
-    pub fn new(storage: Arc<Storage>, max_message_chars: usize, limiter: ChatLimiter) -> Rooms {
+    pub fn new(storage: Arc<Storage>, max_message_chars: usize, limiter: RateLimiter) -> Rooms {
         Rooms {
             rooms: Mutex::default(),
             next_id: AtomicU64::new(0),
@@ -653,6 +671,15 @@ async fn handle_socket(
     ip: IpAddr,
     turn: Option<turn::Credentials>,
 ) {
+    if let Some(challenges) = &state.challenges {
+        if let Err(reason) = prove_join(&mut socket, challenges, ip).await {
+            tracing::debug!(room, %ip, reason, "not let in");
+            let refused = encode(&ServerMsg::Refused { reason });
+            let _ = socket.send(Message::Text(refused)).await;
+            return;
+        }
+    }
+
     let (tx, mut rx) = mpsc::channel(OUTGOING_QUEUE);
     let settings = ClientSettings {
         max_upload_bytes: state.max_upload_bytes,
@@ -681,6 +708,42 @@ async fn handle_socket(
     }
 
     state.rooms.leave(&room, me.id);
+}
+
+/// Sends the join challenge and checks the browser's answer.
+async fn prove_join(
+    socket: &mut WebSocket,
+    challenges: &Arc<Challenges>,
+    ip: IpAddr,
+) -> Result<(), &'static str> {
+    let challenge = challenges.issue(Purpose::Join);
+    let msg = encode(&ServerMsg::Challenge {
+        challenge: &challenge,
+    });
+    socket
+        .send(Message::Text(msg))
+        .await
+        .map_err(|_| "disconnected")?;
+    let answer = tokio::time::timeout(JOIN_ANSWER_TIMEOUT, async {
+        loop {
+            match socket.recv().await {
+                Some(Ok(Message::Text(text))) => return Some(text),
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| "took too long to answer the challenge")?
+    .ok_or("disconnected")?;
+    let nonce = serde_json::from_str::<Proof>(&answer)
+        .ok()
+        .and_then(|p| p.nonce.parse().ok())
+        .ok_or("expected the answer to the challenge")?;
+    match challenges.check(&challenge.challenge, nonce, ip).await? {
+        Purpose::Join => Ok(()),
+        Purpose::Upload(_) => Err("wrong challenge"),
+    }
 }
 
 #[cfg(test)]
