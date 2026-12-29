@@ -95,7 +95,6 @@ async fn main() -> ExitCode {
     }
 
     let addr = config.server.bind;
-    let max_upload_mb = config.uploads.max_file_size_mb;
     let db_path = data_dir.join("data.db");
     let db = match db::Db::open(&db_path) {
         Ok(db) => Arc::new(db),
@@ -129,7 +128,7 @@ async fn main() -> ExitCode {
         storage,
         db,
         upload_dir,
-        max_upload_bytes: max_upload_mb * MIB,
+        max_upload_bytes: config.uploads.max_file_size_mb * MIB,
         stun_servers: config.webrtc.stun_servers.clone(),
     });
     // Deletes old messages and files, now and then every minute.
@@ -170,7 +169,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    tracing::info!("listening on http://{addr} (max upload {max_upload_mb} MiB)");
+    tracing::info!("listening on http://{addr}");
     let network = &config.network;
     let rate = |kib_s: u64| (kib_s > 0).then_some(kib_s * 1024);
     let throttle = Arc::new(throttle::Throttle::new(
