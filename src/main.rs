@@ -42,7 +42,7 @@ async fn main() {
         .expect("BIND must be a valid socket address, e.g. 0.0.0.0:8080");
 
     let upload_dir =
-        PathBuf::from(std::env::var("UPLOAD_DIR").unwrap_or_else(|_| "uploads".into()));
+        PathBuf::from(std::env::var("UPLOAD_DIR").unwrap_or_else(|_| "server_data/uploads".into()));
     let max_upload_mb: u64 = std::env::var("MAX_UPLOAD_MB")
         .unwrap_or_else(|_| "100".into())
         .parse()
