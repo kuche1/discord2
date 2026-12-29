@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>discord2</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="landing">
+  <main class="card">
+    <h1>discord2</h1>
+    <p>No account needed. Create a room and share the link.</p>
+
+    <button id="create">Create a new room</button>
+
+    <form id="join">
+      <label for="room-name">…or join a room by name</label>
+      <div class="row">
+        <input id="room-name" placeholder="room-name" pattern="[A-Za-z0-9_\-]{1,64}" required>
+        <button type="submit">Join</button>
+      </div>
+    </form>
+  </main>
+
+  <script>
+    function randomRoomName() {
+      const bytes = crypto.getRandomValues(new Uint8Array(6));
+      return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    document.getElementById("create").onclick = () => {
+      location.href = "/r/" + randomRoomName();
+    };
+
+    document.getElementById("join").onsubmit = (e) => {
+      e.preventDefault();
+      const name = document.getElementById("room-name").value.trim();
+      location.href = "/r/" + encodeURIComponent(name);
+    };
+  </script>
+</body>
+</html>

@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Room · discord2</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="room">
+  <header>
+    <a href="/" class="logo">discord2</a>
+    <span id="room-title"></span>
+    <button id="copy-link">Copy invite link</button>
+  </header>
+
+  <main>
+    <p class="placeholder">Chat, files and screen sharing will appear here in the next steps.</p>
+  </main>
+
+  <script>
+    const room = decodeURIComponent(location.pathname.split("/")[2] || "");
+    document.getElementById("room-title").textContent = "#" + room;
+    document.title = "#" + room + " · discord2";
+
+    document.getElementById("copy-link").onclick = async (e) => {
+      try {
+        await navigator.clipboard.writeText(location.href);
+        e.target.textContent = "Copied!";
+      } catch {
+        // The clipboard API needs HTTPS or localhost; fall back to a prompt.
+        prompt("Copy this link:", location.href);
+      }
+      setTimeout(() => (e.target.textContent = "Copy invite link"), 1500);
+    };
+  </script>
+</body>
+</html>
