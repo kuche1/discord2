@@ -7,6 +7,11 @@
 //!   kept as it is.
 //! - Settings the server does not know about are all reported, and the
 //!   server refuses to start (the file is left untouched).
+//!
+//! Every setting `x` has a companion `x_info` string explaining it. The
+//! `_info` items are how the server talks to the person editing the file:
+//! they belong to the server and are overwritten whenever their text changes
+//! in a new version. Comments belong to the user and are never touched.
 
 use std::{
     fmt, io,
@@ -19,26 +24,31 @@ use toml_edit::{DocumentMut, Item, Table};
 
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
-/// Every setting with its default value and an explanation. This is both
-/// what a new config file looks like and the list of known settings.
-const DEFAULT_CONFIG: &str = r#"# discord2 server settings.
-#
-# Settings missing from this file are added automatically with their
-# default values. Unknown settings stop the server with an error.
-# Changes take effect when the server is restarted.
+/// Suffix of the explanation that accompanies every setting.
+const INFO_SUFFIX: &str = "_info";
 
-[server]
-# Address and port to listen on.
+/// Every setting with its default value and its `_info` explanation. This
+/// is what a new config file looks like and the list of known settings.
+/// No comments here: comments in the file belong to the user.
+const DEFAULT_CONFIG: &str = r#"[server]
 bind = "0.0.0.0:8080"
+bind_info = """
+Address and port to listen on.
+"0.0.0.0:8080" accepts connections on every network interface;
+"127.0.0.1:8080" only from this machine (e.g. when a reverse proxy
+runs on the same machine)."""
 
 [uploads]
-# Largest file a user may upload, in MiB.
 max_file_size_mb = 100
+max_file_size_mb_info = """
+Largest file a user may upload, in MiB (1 MiB = 1024 * 1024 bytes).
+Must be at least 1."""
 
 [log]
-# Which messages to print: "error", "warn", "info", "debug", "trace",
-# or per module, e.g. "discord2=debug,tower_http=info".
 level = "discord2=debug,tower_http=info"
+level_info = """
+Which messages the server prints: "error", "warn", "info", "debug",
+"trace", or a level per module, e.g. "discord2=debug,tower_http=info"."""
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +84,8 @@ pub struct Loaded {
     pub created: bool,
     /// Settings that were missing and have been added, e.g. `uploads.max_file_size_mb`.
     pub added: Vec<String>,
+    /// `_info` items that were missing or out of date and have been rewritten.
+    pub info_updated: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -140,7 +152,7 @@ pub fn load(data_dir: &Path) -> Result<Loaded, ConfigError> {
     // Check the values before saving anything, so a broken file is never rewritten.
     let config = parse_and_validate(&doc).map_err(|e| ConfigError::Invalid(path.clone(), e))?;
 
-    if !report.added.is_empty() {
+    if !report.added.is_empty() || !report.info_updated.is_empty() {
         std::fs::write(&path, doc.to_string()).map_err(|e| ConfigError::Io(path.clone(), e))?;
     }
 
@@ -149,19 +161,22 @@ pub fn load(data_dir: &Path) -> Result<Loaded, ConfigError> {
         path,
         created,
         added: report.added,
+        info_updated: report.info_updated,
     })
 }
 
 #[derive(Default, Debug)]
 struct MergeReport {
     added: Vec<String>,
+    info_updated: Vec<String>,
     unknown: Vec<String>,
     wrong_shape: Vec<String>,
 }
 
-/// Adds every default setting missing from `doc`, and lists settings in
-/// `doc` that have no default (unknown) or are a section where a value is
-/// expected (or the other way round).
+/// Adds every default setting missing from `doc`, brings every `_info`
+/// item up to date, and lists settings in `doc` that have no default
+/// (unknown) or are a section where a value is expected (or the other way
+/// round).
 fn fill_in_defaults(doc: &mut DocumentMut) -> MergeReport {
     let defaults: DocumentMut = DEFAULT_CONFIG
         .parse()
@@ -180,8 +195,10 @@ fn merge_table(defaults: &Table, user: &mut Table, prefix: &str, report: &mut Me
         }
     };
 
+    let mut changed = false;
     for (key, default_item) in defaults.iter() {
         let name = full(key);
+        let is_info = key.ends_with(INFO_SUFFIX) && default_item.is_value();
         match user.get_mut(key) {
             None => {
                 let (formatted_key, _) = defaults
@@ -193,7 +210,25 @@ fn merge_table(defaults: &Table, user: &mut Table, prefix: &str, report: &mut Me
                     table.set_position(None);
                 }
                 user.insert_formatted(formatted_key, item);
-                report.added.push(name);
+                changed = true;
+                if is_info {
+                    report.info_updated.push(name);
+                } else {
+                    report.added.push(name);
+                }
+            }
+            Some(user_item) if is_info => {
+                // The server owns `_info` items: replace the text if it differs,
+                // but keep the user's formatting around it (e.g. a trailing comment).
+                if user_item.as_str() != default_item.as_str() {
+                    let mut value = default_item.as_value().expect("is_info").clone();
+                    if let Some(old) = user_item.as_value() {
+                        *value.decor_mut() = old.decor().clone();
+                    }
+                    *user_item = Item::Value(value);
+                    changed = true;
+                    report.info_updated.push(name);
+                }
             }
             Some(user_item) => match (default_item, user_item) {
                 (Item::Table(default_table), Item::Table(user_table)) => {
@@ -219,10 +254,49 @@ fn merge_table(defaults: &Table, user: &mut Table, prefix: &str, report: &mut Me
             report.unknown.push(full(key));
         }
     }
+
+    // Keys added above went to the end of the section, and `_info` items
+    // written by older versions may be elsewhere; move each `_info` right
+    // below its setting. (Not at the top level, where sections live.)
+    if changed && !prefix.is_empty() {
+        place_info_after_settings(user);
+    }
+}
+
+/// Reorders a section so every `x_info` comes right after `x`. Everything
+/// else keeps its order, and comments stay attached to their keys.
+fn place_info_after_settings(table: &mut Table) {
+    let order: Vec<String> = table.iter().map(|(key, _)| key.to_owned()).collect();
+    let position = |key: &str| order.iter().position(|k| k == key);
+    let rank = |key: &str| -> (usize, u8) {
+        if let Some(setting) = key.strip_suffix(INFO_SUFFIX)
+            && let Some(p) = position(setting)
+        {
+            return (p, 1);
+        }
+        (position(key).unwrap_or(usize::MAX), 0)
+    };
+    table.sort_values_by(|k1, _, k2, _| rank(k1.get()).cmp(&rank(k2.get())));
+}
+
+/// A copy of `doc` without the `_info` items, for reading the settings.
+fn without_info(doc: &DocumentMut) -> DocumentMut {
+    fn strip(table: &mut Table) {
+        table.retain(|key, item| !(key.ends_with(INFO_SUFFIX) && item.is_value()));
+        for (_, item) in table.iter_mut() {
+            if let Item::Table(sub) = item {
+                strip(sub);
+            }
+        }
+    }
+    let mut doc = doc.clone();
+    strip(doc.as_table_mut());
+    doc
 }
 
 fn parse_and_validate(doc: &DocumentMut) -> Result<Config, String> {
-    let config: Config = toml_edit::de::from_document(doc.clone()).map_err(|e| e.to_string())?;
+    let config: Config =
+        toml_edit::de::from_document(without_info(doc)).map_err(|e| e.to_string())?;
 
     if config.uploads.max_file_size_mb == 0 {
         return Err("uploads.max_file_size_mb must be at least 1".into());
@@ -256,12 +330,87 @@ mod tests {
     }
 
     #[test]
+    fn every_setting_has_info() {
+        fn check(table: &Table, prefix: &str) {
+            for (key, item) in table.iter() {
+                match item {
+                    Item::Table(sub) => check(sub, key),
+                    _ if key.ends_with(INFO_SUFFIX) => {
+                        let setting = key.strip_suffix(INFO_SUFFIX).unwrap();
+                        assert!(table.contains_key(setting), "{prefix}.{key} has no setting");
+                        assert!(item.is_str(), "{prefix}.{key} must be a string");
+                    }
+                    _ => assert!(
+                        table.contains_key(&format!("{key}{INFO_SUFFIX}")),
+                        "{prefix}.{key} has no {key}{INFO_SUFFIX}"
+                    ),
+                }
+            }
+        }
+        let defaults: DocumentMut = DEFAULT_CONFIG.parse().unwrap();
+        check(defaults.as_table(), "");
+    }
+
+    #[test]
+    fn info_is_added_after_its_setting_and_user_comments_stay() {
+        let user = "[server]\n# my comment\nbind = \"127.0.0.1:9000\"\n";
+        let (text, report) = merged(user);
+        assert_eq!(report.info_updated, ["server.bind_info"]);
+        assert_eq!(report.added, ["uploads", "log"]); // whole sections, _info included
+        let server = text.split("[uploads]").next().unwrap();
+        let info_at = server.find("bind_info").unwrap();
+        let comment_at = server.find("# my comment").unwrap();
+        let bind_at = server.find("bind =").unwrap();
+        assert!(
+            comment_at < bind_at && bind_at < info_at,
+            "unexpected order:\n{server}"
+        );
+    }
+
+    #[test]
+    fn outdated_info_is_replaced_keeping_trailing_comment() {
+        let (text, report) = merged(
+            &DEFAULT_CONFIG
+                .replace("Largest file a user may upload", "OLD TEXT")
+                .replace("max_file_size_mb = 100", "max_file_size_mb = 7 # mine"),
+        );
+        assert_eq!(report.info_updated, ["uploads.max_file_size_mb_info"]);
+        assert!(!text.contains("OLD TEXT"));
+        assert!(text.contains("max_file_size_mb = 7 # mine"));
+
+        let start = DEFAULT_CONFIG.find("bind_info").unwrap();
+        let end = start + 3 + DEFAULT_CONFIG[start..].find("\"\"\"\n\n").unwrap();
+        let bind_info = &DEFAULT_CONFIG[start..end];
+        let (text, report) =
+            merged(&DEFAULT_CONFIG.replace(bind_info, "bind_info = \"old\" # note"));
+        assert_eq!(report.info_updated, ["server.bind_info"]);
+        assert!(text.contains("accepts connections on every network interface"));
+        assert!(
+            text.contains("# note"),
+            "trailing comment on _info lost:\n{text}"
+        );
+    }
+
+    #[test]
+    fn info_without_a_setting_is_unknown() {
+        let (_, report) = merged("[server]\nfoo_info = \"x\"\n");
+        assert_eq!(report.unknown, ["server.foo_info"]);
+    }
+
+    #[test]
     fn missing_settings_are_added_and_user_text_is_kept() {
         let user = "# my comment\n[server]\nbind = \"127.0.0.1:9000\" # local only\n";
         let (text, report) = merged(user);
         assert_eq!(report.added, ["uploads", "log"]);
-        assert!(text.starts_with(user), "user text changed:\n{text}");
-        assert!(text.contains("# Largest file a user may upload, in MiB."));
+        assert!(
+            text.starts_with("# my comment\n[server]\n"),
+            "user text changed:\n{text}"
+        );
+        assert!(
+            text.contains("bind = \"127.0.0.1:9000\" # local only\n"),
+            "user text changed:\n{text}"
+        );
+        assert!(text.contains("Largest file a user may upload"));
         let config = parse_and_validate(&text.parse().unwrap()).unwrap();
         assert_eq!(config.server.bind.port(), 9000);
         assert_eq!(config.uploads.max_file_size_mb, 100);

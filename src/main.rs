@@ -80,6 +80,9 @@ async fn main() -> ExitCode {
     for key in &loaded.added {
         tracing::info!("added missing setting {key} to {}", loaded.path.display());
     }
+    for key in &loaded.info_updated {
+        tracing::info!("updated {key} in {}", loaded.path.display());
+    }
 
     let upload_dir = data_dir.join("uploads");
     if let Err(e) = tokio::fs::create_dir_all(&upload_dir).await {
