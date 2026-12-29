@@ -13,6 +13,8 @@
     <span id="status"></span>
     <button id="change-room" class="secondary">Change room</button>
     <button id="create-room" class="secondary">Create room</button>
+    <button id="voice">Join voice</button>
+    <button id="mute" class="secondary" hidden>Mute</button>
     <button id="share-screen">Share screen</button>
     <button id="change-name" class="secondary">Change name</button>
     <button id="copy-link">Copy invite link</button>
@@ -77,7 +79,10 @@
 
   <script src="/static/rooms.js"></script>
   <script src="/static/zip.js"></script>
+  <div id="voice-audio" hidden></div>
+
   <script src="/static/screen.js"></script>
+  <script src="/static/voice.js"></script>
   <script src="/static/room.js"></script>
 </body>
 </html>

@@ -5,10 +5,10 @@
 //! outgoing queue; the server pushes JSON messages into it and the
 //! connection task writes them to the socket.
 //!
-//! Screen sharing uses WebRTC: video flows directly between browsers. The
-//! server only tracks who is sharing and relays the connection setup
-//! messages ("signals") between two members of the same room, without
-//! looking inside them.
+//! Screen sharing and voice chat use WebRTC: video and sound flow directly
+//! between browsers. The server only tracks who is sharing and who is in
+//! voice, and relays the connection setup messages ("signals") between two
+//! members of the same room, without looking inside them.
 
 use std::{
     collections::HashMap,
@@ -73,6 +73,7 @@ struct Member {
     token: String,
     /// Whether this member is currently sharing their screen.
     sharing: bool,
+    voice: Voice,
     tx: mpsc::Sender<Utf8Bytes>,
 }
 
@@ -82,12 +83,20 @@ pub struct MemberInfo {
     pub name: String,
 }
 
+/// Whether a member is in the room's voice chat, and muted there.
+#[derive(Clone, Copy, Default, PartialEq, Serialize)]
+struct Voice {
+    active: bool,
+    muted: bool,
+}
+
 /// A member as listed in the welcome message.
 #[derive(Serialize)]
 struct MemberState {
     id: MemberId,
     name: String,
     sharing: bool,
+    voice: Voice,
 }
 
 /// Settings the browser needs, sent in the welcome message.
@@ -145,6 +154,12 @@ enum ServerMsg<'a> {
         id: MemberId,
         active: bool,
     },
+    /// A member joined or left voice chat, or (un)muted.
+    Voice {
+        id: MemberId,
+        active: bool,
+        muted: bool,
+    },
     /// A WebRTC setup message from another member, passed on unchanged.
     Signal {
         from: MemberId,
@@ -169,6 +184,11 @@ enum ClientMsg {
     /// I started or stopped sharing my screen.
     Sharing {
         active: bool,
+    },
+    /// I joined or left voice chat, or (un)muted.
+    Voice {
+        active: bool,
+        muted: bool,
     },
     /// Pass `data` on to member `to` in the same room.
     Signal {
@@ -271,6 +291,7 @@ impl Rooms {
             name: me.name.clone(),
             token: token.clone(),
             sharing: false,
+            voice: Voice::default(),
             tx,
         };
         room.members.insert(me.id, member);
@@ -282,6 +303,7 @@ impl Rooms {
                 id,
                 name: m.name.clone(),
                 sharing: m.sharing,
+                voice: m.voice,
             })
             .collect();
         members.sort_by_key(|m| m.id);
@@ -445,6 +467,28 @@ impl Rooms {
                 member.sharing = active;
                 tracing::info!(room = room_name, member = me.id, active, "screen sharing");
                 room.broadcast(&ServerMsg::Sharing { id: me.id, active }, None);
+            }
+            ClientMsg::Voice { active, muted } => {
+                let Some(member) = room.members.get_mut(&me.id) else {
+                    return;
+                };
+                let voice = Voice {
+                    active,
+                    muted: active && muted,
+                };
+                if member.voice == voice {
+                    return;
+                }
+                if member.voice.active != voice.active {
+                    tracing::info!(room = room_name, member = me.id, active, "voice chat");
+                }
+                member.voice = voice;
+                let msg = ServerMsg::Voice {
+                    id: me.id,
+                    active: voice.active,
+                    muted: voice.muted,
+                };
+                room.broadcast(&msg, None);
             }
             ClientMsg::Signal { to, data } => {
                 // Only to someone else in the same room; if they just left, drop it.

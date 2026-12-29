@@ -1,0 +1,250 @@
+"use strict";
+
+// Voice chat with WebRTC. Everyone in a room's voice chat is connected
+// directly to everyone else in it (a "mesh"), which works well for a small
+// group. The server only tracks who is in voice and relays the setup
+// messages ("signals").
+//
+// For each pair of people in voice, the one with the lower member id
+// starts the connection (sends the offer), so two people joining at the
+// same moment never both or neither start it. Every signal carries
+// `pc: "voice"`.
+
+const canUseVoice = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+
+let micStream = null;   // my microphone, while I am in voice
+let micMuted = false;
+const voicePeers = new Map(); // member id -> { pc, audio, meter }
+let audioContext = null;
+let myMeter = null;
+const speaking = new Set(); // member ids currently speaking
+
+const voiceButton = document.getElementById("voice");
+const muteButton = document.getElementById("mute");
+const voiceAudioEl = document.getElementById("voice-audio");
+
+if (!canUseVoice) voiceButton.classList.add("unavailable");
+voiceButton.onclick = () => {
+  if (!canUseVoice) return explainCannotUseVoice();
+  micStream ? leaveVoice() : joinVoice();
+};
+muteButton.onclick = () => setMuted(!micMuted);
+
+function explainCannotUseVoice() {
+  if (!window.isSecureContext) {
+    addSystemLine(
+      `Voice chat is blocked by your browser because this page is not secure ` +
+      `(${location.origin}). Browsers only allow the microphone on HTTPS pages or on localhost.`
+    );
+  } else {
+    addSystemLine("Your browser does not support voice chat.");
+  }
+}
+
+// ------------------------------------------------------ joining/leaving
+
+async function joinVoice() {
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (e) {
+    const reasons = {
+      NotAllowedError: "Voice chat needs your microphone; your browser did not allow it.",
+      NotFoundError: "No microphone found. Plug one in (or check that your system's sound settings show it as an input) and try again.",
+      NotReadableError: "Your microphone is in use by another program or could not be opened.",
+    };
+    addSystemLine(reasons[e.name] ?? `Could not use your microphone: ${e.message}`);
+    return;
+  }
+  // Created on a click, so the browser lets it play sound.
+  audioContext ??= new AudioContext();
+  myMeter = newMeter(micStream);
+  micMuted = false;
+  announceVoice();
+  updateVoiceButtons();
+  connectToVoiceMembers();
+}
+
+function leaveVoice() {
+  if (!micStream) return;
+  for (const track of micStream.getTracks()) track.stop();
+  micStream = null;
+  myMeter?.stop();
+  myMeter = null;
+  closeAllVoicePeers();
+  send({ type: "voice", active: false, muted: false });
+  updateVoiceButtons();
+}
+
+function setMuted(muted) {
+  if (!micStream) return;
+  micMuted = muted;
+  for (const track of micStream.getAudioTracks()) track.enabled = !muted;
+  announceVoice();
+  updateVoiceButtons();
+}
+
+function announceVoice() {
+  send({ type: "voice", active: true, muted: micMuted });
+}
+
+function updateVoiceButtons() {
+  voiceButton.textContent = micStream ? "Leave voice" : "Join voice";
+  voiceButton.classList.toggle("danger", !!micStream);
+  muteButton.hidden = !micStream;
+  muteButton.textContent = micMuted ? "Unmute" : "Mute";
+  muteButton.classList.toggle("danger", micMuted);
+}
+
+/** Starts connections to everyone in voice whom I am the one to call. */
+function connectToVoiceMembers() {
+  if (!micStream) return;
+  for (const m of members.values()) {
+    if (m.voice?.active && m.id !== myId && myId < m.id && !voicePeers.has(m.id)) callVoice(m.id);
+  }
+}
+
+// --------------------------------------------------------- connections
+
+function newVoicePeer(id) {
+  const iceServers = stunServers.length ? [{ urls: stunServers }] : [];
+  const pc = new RTCPeerConnection({ iceServers });
+  const peer = { pc, audio: null, meter: null };
+  voicePeers.set(id, peer);
+
+  for (const track of micStream.getTracks()) pc.addTrack(track, micStream);
+  pc.onicecandidate = (e) => {
+    if (e.candidate) signal(id, { pc: "voice", type: "candidate", candidate: e.candidate.toJSON() });
+  };
+  pc.ontrack = (e) => {
+    const stream = e.streams[0];
+    if (!peer.audio) {
+      peer.audio = document.createElement("audio");
+      peer.audio.autoplay = true;
+      voiceAudioEl.append(peer.audio);
+    }
+    peer.audio.srcObject = stream;
+    peer.audio.play().catch(() => {});
+    peer.meter?.stop();
+    peer.meter = newMeter(stream, id);
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === "failed") {
+      const name = members.get(id)?.name ?? "someone";
+      addSystemLine(`Could not connect to ${name} in voice chat (a TURN server may be needed)`);
+      closeVoicePeer(id);
+    }
+  };
+  return peer;
+}
+
+async function callVoice(id) {
+  const { pc } = newVoicePeer(id);
+  await pc.setLocalDescription(); // creates the offer
+  signal(id, { pc: "voice", type: "offer", sdp: pc.localDescription.toJSON() });
+}
+
+function closeVoicePeer(id) {
+  const peer = voicePeers.get(id);
+  if (!peer) return;
+  peer.pc.close();
+  peer.meter?.stop();
+  peer.audio?.remove();
+  voicePeers.delete(id);
+  setSpeaking(id, false);
+}
+
+function closeAllVoicePeers() {
+  for (const id of [...voicePeers.keys()]) closeVoicePeer(id);
+  speaking.clear();
+  renderMembers();
+}
+
+let voiceSignalQueue = Promise.resolve();
+
+function voiceOnSignal(from, data) {
+  // One at a time, in order (see screen.js).
+  voiceSignalQueue = voiceSignalQueue
+    .then(() => handleVoiceSignal(from, data))
+    .catch((e) => console.warn("voice signal failed", e));
+}
+
+async function handleVoiceSignal(from, data) {
+  if (!micStream) return;
+  if (data.type === "offer") {
+    closeVoicePeer(from); // a fresh call replaces an old one
+    const { pc } = newVoicePeer(from);
+    await pc.setRemoteDescription(data.sdp);
+    await pc.setLocalDescription(); // creates the answer
+    signal(from, { pc: "voice", type: "answer", sdp: pc.localDescription.toJSON() });
+  } else if (data.type === "answer") {
+    await voicePeers.get(from)?.pc.setRemoteDescription(data.sdp);
+  } else if (data.type === "candidate") {
+    await voicePeers.get(from)?.pc.addIceCandidate(data.candidate);
+  }
+}
+
+// ------------------------------------------------------------- speaking
+
+/**
+ * Watches the loudness of a stream and marks member `id` (me if omitted)
+ * as speaking while it is above a threshold.
+ */
+function newMeter(stream, id) {
+  const source = audioContext.createMediaStreamSource(stream);
+  const analyser = audioContext.createAnalyser();
+  analyser.fftSize = 512;
+  source.connect(analyser);
+  const samples = new Float32Array(analyser.fftSize);
+  let quietSince = 0;
+  const timer = setInterval(() => {
+    const who = id ?? myId;
+    analyser.getFloatTimeDomainData(samples);
+    let sum = 0;
+    for (const x of samples) sum += x * x;
+    const loud = Math.sqrt(sum / samples.length) > 0.02 && !(id === undefined && micMuted);
+    // Stay "speaking" briefly after it goes quiet, so it doesn't flicker.
+    const now = performance.now();
+    if (loud) quietSince = 0;
+    else if (!quietSince) quietSince = now;
+    setSpeaking(who, loud || now - quietSince < 300);
+  }, 100);
+  return {
+    stop() {
+      clearInterval(timer);
+      source.disconnect();
+      setSpeaking(id ?? myId, false);
+    },
+  };
+}
+
+function setSpeaking(id, isSpeaking) {
+  if (speaking.has(id) === isSpeaking) return;
+  isSpeaking ? speaking.add(id) : speaking.delete(id);
+  membersEl.querySelector(`li[data-id="${id}"]`)?.classList.toggle("speaking", isSpeaking);
+}
+
+// -------------------------------------------- hooks called by room.js
+
+/** Connected (or reconnected): member ids are new, so start over. */
+function voiceOnWelcome() {
+  closeAllVoicePeers();
+  if (micStream) {
+    announceVoice(); // still in voice after a reconnect
+    connectToVoiceMembers();
+  }
+}
+
+function voiceOnDisconnect() {
+  closeAllVoicePeers();
+}
+
+function voiceOnVoice(id, active) {
+  if (!active) closeVoicePeer(id);
+  else if (micStream && id !== myId && myId < id && !voicePeers.has(id)) callVoice(id);
+}
+
+function voiceOnLeft(id) {
+  closeVoicePeer(id);
+}

@@ -8,4 +8,3 @@
 - screen audio sharing (system audio where supported, no voice processing, tell the user when there's no sound)
 - spam rate limit (max messages per client per time)
 - files are attached first and only sent when pressing send (instead of uploading immediately)
-- voice chat

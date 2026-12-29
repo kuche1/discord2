@@ -69,6 +69,7 @@ function connect() {
     members.clear();
     renderMembers();
     screenOnDisconnect();
+    voiceOnDisconnect();
     reconnectTimer = setTimeout(connect, 2000);
   };
 }
@@ -92,6 +93,7 @@ function handle(msg) {
       for (const m of msg.members) members.set(m.id, m);
       renderMembers();
       screenOnWelcome(msg.stun_servers);
+      voiceOnWelcome();
       loadingOlder = false;
       if (oldestMessageId === null) {
         // Nothing shown yet: this is the start of the visible history.
@@ -112,7 +114,7 @@ function handle(msg) {
       loadOlderIfNeeded();
       break;
     case "joined":
-      members.set(msg.member.id, { ...msg.member, sharing: false });
+      members.set(msg.member.id, { ...msg.member, sharing: false, voice: { active: false, muted: false } });
       renderMembers();
       addSystemLine(`${msg.member.name} joined`);
       break;
@@ -121,6 +123,7 @@ function handle(msg) {
       members.delete(msg.id);
       renderMembers();
       screenOnLeft(msg.id);
+      voiceOnLeft(msg.id);
       if (m) addSystemLine(`${m.name} left`);
       break;
     }
@@ -135,8 +138,21 @@ function handle(msg) {
       }
       break;
     }
+    case "voice": {
+      const m = members.get(msg.id);
+      if (!m) break;
+      const wasActive = m.voice.active;
+      m.voice = { active: msg.active, muted: msg.muted };
+      renderMembers();
+      voiceOnVoice(msg.id, msg.active);
+      if (msg.id !== myId && wasActive !== msg.active) {
+        addSystemLine(`${m.name} ${msg.active ? "joined" : "left"} voice chat`);
+      }
+      break;
+    }
     case "signal":
-      screenOnSignal(msg.from, msg.data);
+      if (msg.data?.pc === "voice") voiceOnSignal(msg.from, msg.data);
+      else screenOnSignal(msg.from, msg.data);
       break;
     case "message":
       addMessage(msg.message, msg.author_member);
@@ -346,8 +362,14 @@ function renderMembers() {
   membersEl.replaceChildren(
     ...[...members.values()].map((m) => {
       const li = document.createElement("li");
-      li.textContent = m.name + (m.id === myId ? " (you)" : "") + (m.sharing ? " 🖥" : "");
-      if (m.sharing) li.title = "Sharing their screen";
+      li.dataset.id = m.id;
+      const voice = m.voice?.active ? (m.voice.muted ? " 🔇" : " 🎤") : "";
+      li.textContent = m.name + (m.id === myId ? " (you)" : "") + voice + (m.sharing ? " 🖥" : "");
+      const notes = [];
+      if (m.voice?.active) notes.push(m.voice.muted ? "In voice chat (muted)" : "In voice chat");
+      if (m.sharing) notes.push("Sharing their screen");
+      li.title = notes.join(", ");
+      if (speaking.has(m.id)) li.classList.add("speaking");
       return li;
     })
   );
