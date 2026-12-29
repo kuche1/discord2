@@ -75,13 +75,13 @@ async fn main() -> ExitCode {
         .init();
 
     if loaded.created {
-        tracing::info!("created {} with default settings", loaded.path.display());
+        tracing::info!("created {}", loaded.path.display());
     }
-    for key in &loaded.added {
-        tracing::info!("added missing setting {key} to {}", loaded.path.display());
+    if loaded.defaults_written {
+        tracing::info!("wrote {}", loaded.defaults_path.display());
     }
-    for key in &loaded.info_updated {
-        tracing::info!("updated {key} in {}", loaded.path.display());
+    for line in &loaded.effective {
+        tracing::info!("setting {line}");
     }
 
     let upload_dir = data_dir.join("uploads");
