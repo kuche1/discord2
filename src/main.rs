@@ -5,6 +5,7 @@ mod room;
 mod storage;
 mod stun;
 mod throttle;
+mod turn;
 
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -12,11 +13,11 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     extract::Path,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use tower_http::{services::ServeDir, trace::TraceLayer};
+use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer, trace::TraceLayer};
 
 const STATIC_DIR: &str = "static";
 
@@ -33,6 +34,8 @@ pub struct AppState {
     pub stun_servers: Vec<String>,
     /// Port of the built-in STUN server, if it runs.
     pub stun_port: Option<u16>,
+    /// The built-in TURN server, if it runs.
+    pub turn: Option<Arc<turn::Turn>>,
 }
 
 const USAGE: &str = "\
@@ -126,6 +129,55 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let network = &config.network;
+    let rate = |kib_s: u64| (kib_s > 0).then_some(kib_s * 1024);
+    let throttle = Arc::new(throttle::Throttle::new(
+        throttle::Rates {
+            upload: rate(network.server_upload_kib_s),
+            download: rate(network.server_download_kib_s),
+        },
+        throttle::Rates {
+            upload: rate(network.client_upload_kib_s),
+            download: rate(network.client_download_kib_s),
+        },
+        config.server.trusted_proxies.clone(),
+        // Checked when the config was loaded.
+        axum::http::HeaderName::try_from(&config.server.client_ip_header)
+            .expect("valid header name"),
+    ));
+
+    // STUN, and TURN on the same port.
+    let mut turn = None;
+    if config.stun.enabled {
+        let stun_addr = config.stun.bind;
+        let socket = match tokio::net::UdpSocket::bind(stun_addr).await {
+            Ok(socket) => Arc::new(socket),
+            Err(e) => {
+                tracing::error!("could not start the STUN server on udp://{stun_addr}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if config.turn.enabled {
+            let settings = turn::Settings {
+                public_ip: config.turn.public_ip,
+                port_min: config.turn.relay_port_min,
+                port_max: config.turn.relay_port_max,
+                max_allocations_per_client: config.turn.max_allocations_per_client,
+            };
+            let server = Arc::new(turn::Turn::new(socket.clone(), throttle.clone(), settings));
+            tokio::spawn(turn::run_cleanup(server.clone()));
+            turn = Some(server);
+            tracing::info!(
+                "STUN and TURN server on udp://{stun_addr}, relays on UDP ports {}-{}",
+                config.turn.relay_port_min,
+                config.turn.relay_port_max
+            );
+        } else {
+            tracing::info!("STUN server on udp://{stun_addr}");
+        }
+        tokio::spawn(stun::run(socket, throttle.clone(), turn.clone()));
+    }
+
     let state = Arc::new(AppState {
         rooms: room::Rooms::new(storage.clone(), config.chat.max_message_chars),
         storage,
@@ -134,6 +186,7 @@ async fn main() -> ExitCode {
         max_upload_bytes: config.uploads.max_file_size_mb * MIB,
         stun_servers: config.webrtc.stun_servers.clone(),
         stun_port: config.stun.enabled.then_some(config.stun.bind.port()),
+        turn,
     });
     // Deletes old messages and files, now and then every minute.
     tokio::spawn(storage::run_cleanup(state.clone()));
@@ -161,7 +214,18 @@ async fn main() -> ExitCode {
         )
         .route("/files/{id}/{name}", get(files::download))
         // CSS, JS and other assets.
-        .nest_service("/static", ServeDir::new(STATIC_DIR))
+        // Browsers check for a newer version on every load (a quick "not
+        // modified" when there is none), so an update never leaves them
+        // running old scripts against a new server.
+        .nest_service(
+            "/static",
+            tower::ServiceBuilder::new()
+                .layer(SetResponseHeaderLayer::overriding(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache"),
+                ))
+                .service(ServeDir::new(STATIC_DIR)),
+        )
         .layer(axum::middleware::from_fn(throttle::identify_client))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
@@ -174,37 +238,6 @@ async fn main() -> ExitCode {
         }
     };
     tracing::info!("listening on http://{addr}");
-
-    let network = &config.network;
-    let rate = |kib_s: u64| (kib_s > 0).then_some(kib_s * 1024);
-    let throttle = Arc::new(throttle::Throttle::new(
-        throttle::Rates {
-            upload: rate(network.server_upload_kib_s),
-            download: rate(network.server_download_kib_s),
-        },
-        throttle::Rates {
-            upload: rate(network.client_upload_kib_s),
-            download: rate(network.client_download_kib_s),
-        },
-        config.server.trusted_proxies.clone(),
-        // Checked when the config was loaded.
-        axum::http::HeaderName::try_from(&config.server.client_ip_header)
-            .expect("valid header name"),
-    ));
-
-    if config.stun.enabled {
-        let stun_addr = config.stun.bind;
-        match tokio::net::UdpSocket::bind(stun_addr).await {
-            Ok(socket) => {
-                tracing::info!("STUN server on udp://{stun_addr}");
-                tokio::spawn(stun::run(socket, throttle.clone()));
-            }
-            Err(e) => {
-                tracing::error!("could not start the STUN server on udp://{stun_addr}: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
 
     let listener = throttle::ThrottledListener::new(listener, throttle);
     let app = app.into_make_service_with_connect_info::<throttle::ConnInfo>();

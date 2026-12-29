@@ -26,7 +26,7 @@ use axum::{
         Path, Query, State,
         ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,7 @@ use crate::{
     is_valid_room_name,
     storage::{Storage, StoreError},
     throttle::ClientIp,
+    turn,
 };
 
 pub type MemberId = u64;
@@ -110,6 +111,9 @@ pub struct ClientSettings<'a> {
     /// Port of the built-in STUN server, if it runs. Browsers reach it at
     /// the website's host name, which only they know for sure.
     pub stun_port: Option<u16>,
+    /// This member's credentials for the built-in TURN server (same host
+    /// name and port).
+    pub turn: Option<&'a turn::Credentials>,
 }
 
 /// Messages the server sends to browsers.
@@ -130,6 +134,7 @@ enum ServerMsg<'a> {
         max_upload_bytes: u64,
         stun_servers: &'a [String],
         stun_port: Option<u16>,
+        turn: Option<&'a turn::Credentials>,
     },
     Joined {
         member: &'a MemberInfo,
@@ -336,6 +341,7 @@ impl Rooms {
             max_upload_bytes: settings.max_upload_bytes,
             stun_servers: settings.stun_servers,
             stun_port: settings.stun_port,
+            turn: settings.turn,
         };
         room.members[&me.id].send(me.id, encode(&welcome));
 
@@ -545,6 +551,7 @@ pub async fn ws_handler(
     Query(q): Query<JoinQuery>,
     State(state): State<Arc<AppState>>,
     Extension(ClientIp(ip)): Extension<ClientIp>,
+    headers: HeaderMap,
 ) -> Response {
     if !is_valid_room_name(&room) {
         return (StatusCode::BAD_REQUEST, "invalid room name").into_response();
@@ -556,8 +563,16 @@ pub async fn ws_handler(
         )
             .into_response();
     };
+    // TURN relays are at the address the browser reached us at.
+    let turn = match &state.turn {
+        Some(turn) => {
+            let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+            turn.credentials_for(host).await
+        }
+        None => None,
+    };
     ws.max_message_size(state.rooms.max_ws_message_bytes())
-        .on_upgrade(move |socket| handle_socket(socket, state, room, name, ip))
+        .on_upgrade(move |socket| handle_socket(socket, state, room, name, ip, turn))
 }
 
 async fn handle_socket(
@@ -566,12 +581,14 @@ async fn handle_socket(
     room: String,
     name: String,
     ip: IpAddr,
+    turn: Option<turn::Credentials>,
 ) {
     let (tx, mut rx) = mpsc::channel(OUTGOING_QUEUE);
     let settings = ClientSettings {
         max_upload_bytes: state.max_upload_bytes,
         stun_servers: &state.stun_servers,
         stun_port: state.stun_port,
+        turn: turn.as_ref(),
     };
     let me = state.rooms.join(&room, name, tx, &settings, ip);
 

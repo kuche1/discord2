@@ -203,6 +203,46 @@ on the same local network."#,
 standard STUN port."#,
     },
     Setting {
+        section: "turn",
+        key: "enabled",
+        default: "true",
+        about: r#"Run the built-in TURN server, on the STUN port (it needs
+stun.enabled). When two browsers can't connect directly (strict
+firewalls, some mobile networks), their screen sharing and voice go
+through it instead, counting against the speed limits. Only people in a
+room can use it. Besides the STUN port, the relay ports
+(turn.relay_port_min to turn.relay_port_max, UDP) must be reachable."#,
+    },
+    Setting {
+        section: "turn",
+        key: "public_ip",
+        default: r#""""#,
+        about: r#"The IPv4 address relays are reachable at from the internet. "" =
+the address of the host name people use to open the website (from DNS),
+which is right unless that name points somewhere else (e.g. a CDN)."#,
+    },
+    Setting {
+        section: "turn",
+        key: "relay_port_min",
+        default: "49160",
+        about: "First of the UDP ports used for relays: one per connection being
+relayed.",
+    },
+    Setting {
+        section: "turn",
+        key: "relay_port_max",
+        default: "49169",
+        about: "Last of the UDP ports used for relays.",
+    },
+    Setting {
+        section: "turn",
+        key: "max_allocations_per_client",
+        default: "3",
+        about: "Most relays one client (IP address) may have at once. Relays are only
+used for connections that fail without one; each screen being watched
+and each person in voice chat with them can then take one.",
+    },
+    Setting {
         section: "log",
         key: "level",
         default: r#""discord2=debug,tower_http=info""#,
@@ -267,6 +307,7 @@ pub struct Config {
     pub storage: StorageConfig,
     pub webrtc: WebrtcConfig,
     pub stun: StunConfig,
+    pub turn: TurnConfig,
     pub log: LogConfig,
 }
 
@@ -281,6 +322,30 @@ pub struct WebrtcConfig {
 pub struct StunConfig {
     pub enabled: bool,
     pub bind: SocketAddr,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnConfig {
+    pub enabled: bool,
+    #[serde(deserialize_with = "optional_ipv4")]
+    pub public_ip: Option<std::net::Ipv4Addr>,
+    pub relay_port_min: u16,
+    pub relay_port_max: u16,
+    pub max_allocations_per_client: usize,
+}
+
+/// "" or an IPv4 address.
+fn optional_ipv4<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<std::net::Ipv4Addr>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse()
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom(format!("{text:?} is not an IPv4 address")))
 }
 
 #[derive(Debug, Deserialize)]
@@ -540,6 +605,19 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
             config.server.client_ip_header
         ));
     }
+    let turn = &config.turn;
+    if turn.enabled && !config.stun.enabled {
+        return Err("turn.enabled needs stun.enabled (TURN runs on the STUN port)".into());
+    }
+    if turn.relay_port_min == 0 || turn.relay_port_min > turn.relay_port_max {
+        return Err(format!(
+            "turn.relay_port_min ({}) must be at least 1 and not above turn.relay_port_max ({})",
+            turn.relay_port_min, turn.relay_port_max
+        ));
+    }
+    if turn.max_allocations_per_client == 0 {
+        return Err("turn.max_allocations_per_client must be at least 1".into());
+    }
     if !crate::is_valid_room_name(&config.rooms.default) {
         return Err(format!(
             "rooms.default {:?} is not a valid room name: use letters, digits, \"-\" and \"_\" (1-64)",
@@ -717,6 +795,14 @@ mod tests {
         assert!(check("server.client_ip_header = \"\"").contains("client_ip_header"));
         resolve(&doc("server.client_ip_header = \"X-Real-IP\"")).unwrap();
         resolve(&doc("network.server_download_kib_s = 0")).unwrap();
+        assert!(check("turn.public_ip = \"::1\"").contains("IPv4"));
+        assert!(
+            check("turn.relay_port_min = 50000\nturn.relay_port_max = 49999")
+                .contains("relay_port_min")
+        );
+        assert!(check("stun.enabled = false").contains("needs stun.enabled"));
+        resolve(&doc("stun.enabled = false\nturn.enabled = false")).unwrap();
+        resolve(&doc("turn.public_ip = \"203.0.113.5\"")).unwrap();
         resolve(&doc("webrtc.stun_servers = []")).unwrap();
         resolve(&doc("chat.keep_days = 0\nuploads.keep_days = 0")).unwrap();
     }

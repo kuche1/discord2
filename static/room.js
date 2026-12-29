@@ -92,10 +92,7 @@ function handle(msg) {
       members.clear();
       for (const m of msg.members) members.set(m.id, m);
       renderMembers();
-      // The built-in STUN server is at the same host name as this page.
-      screenOnWelcome(
-        msg.stun_port ? [`stun:${location.hostname}:${msg.stun_port}`, ...msg.stun_servers] : msg.stun_servers
-      );
+      screenOnWelcome(...iceServersFrom(msg));
       voiceOnWelcome();
       loadingOlder = false;
       if (oldestMessageId === null) {
@@ -177,6 +174,23 @@ function handle(msg) {
 }
 
 // ----------------------------------------------------------- rendering
+
+/**
+ * The STUN servers and the TURN server (or null) for screen sharing and
+ * voice chat. The built-in ones are at the same host name as this page.
+ */
+function iceServersFrom(welcome) {
+  const host = location.hostname;
+  const stun = [];
+  if (welcome.stun_port) stun.push({ urls: `stun:${host}:${welcome.stun_port}` });
+  for (const url of welcome.stun_servers) stun.push({ urls: url });
+  const turn = welcome.turn && {
+    urls: `turn:${host}:${welcome.turn.port}?transport=udp`,
+    username: welcome.turn.username,
+    credential: welcome.turn.credential,
+  };
+  return [stun, turn];
+}
 
 function setStatus(text) {
   statusEl.textContent = text;

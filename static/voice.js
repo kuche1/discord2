@@ -9,6 +9,9 @@
 // starts the connection (sends the offer), so two people joining at the
 // same moment never both or neither start it. Every signal carries
 // `pc: "voice"`.
+//
+// Like screen sharing, a call first tries without the TURN server; if it
+// fails, the caller calls again with it (see screen.js).
 
 const canUseVoice = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
 
@@ -107,10 +110,9 @@ function connectToVoiceMembers() {
 
 // --------------------------------------------------------- connections
 
-function newVoicePeer(id) {
-  const iceServers = stunServers.length ? [{ urls: stunServers }] : [];
-  const pc = new RTCPeerConnection({ iceServers });
-  const peer = { pc, audio: null, meter: null };
+function newVoicePeer(id, relay = false) {
+  const pc = new RTCPeerConnection(rtcConfig(relay));
+  const peer = { pc, audio: null, meter: null, relay };
   voicePeers.set(id, peer);
 
   for (const track of micStream.getTracks()) pc.addTrack(track, micStream);
@@ -129,20 +131,25 @@ function newVoicePeer(id) {
     peer.meter?.stop();
     peer.meter = newMeter(stream, id);
   };
-  pc.onconnectionstatechange = () => {
-    if (pc.connectionState === "failed") {
+  onConnectionTrouble(pc, () => {
+    if (voicePeers.get(id) !== peer) return; // already replaced or closed
+    closeVoicePeer(id);
+    if (relay || !turnServer) {
       const name = members.get(id)?.name ?? "someone";
-      addSystemLine(`Could not connect to ${name} in voice chat (a TURN server may be needed)`);
-      closeVoicePeer(id);
+      addSystemLine(`Could not connect to ${name} in voice chat`);
+    } else if (myId < id) {
+      callVoice(id, true); // call again through the TURN server
+    } else {
+      signal(id, { pc: "voice", type: "retry" }); // ask the caller to
     }
-  };
+  });
   return peer;
 }
 
-async function callVoice(id) {
-  const { pc } = newVoicePeer(id);
+async function callVoice(id, relay = false) {
+  const { pc } = newVoicePeer(id, relay);
   await pc.setLocalDescription(); // creates the offer
-  signal(id, { pc: "voice", type: "offer", sdp: pc.localDescription.toJSON() });
+  signal(id, { pc: "voice", type: "offer", sdp: pc.localDescription.toJSON(), relay });
 }
 
 function closeVoicePeer(id) {
@@ -174,7 +181,7 @@ async function handleVoiceSignal(from, data) {
   if (!micStream) return;
   if (data.type === "offer") {
     closeVoicePeer(from); // a fresh call replaces an old one
-    const { pc } = newVoicePeer(from);
+    const { pc } = newVoicePeer(from, !!data.relay);
     await pc.setRemoteDescription(data.sdp);
     await pc.setLocalDescription(); // creates the answer
     signal(from, { pc: "voice", type: "answer", sdp: pc.localDescription.toJSON() });
@@ -182,6 +189,12 @@ async function handleVoiceSignal(from, data) {
     await voicePeers.get(from)?.pc.setRemoteDescription(data.sdp);
   } else if (data.type === "candidate") {
     await voicePeers.get(from)?.pc.addIceCandidate(data.candidate);
+  } else if (data.type === "retry") {
+    // The call to them failed on their side: call again with TURN.
+    if (myId < from && turnServer && !voicePeers.get(from)?.relay) {
+      closeVoicePeer(from);
+      callVoice(from, true);
+    }
   }
 }
 

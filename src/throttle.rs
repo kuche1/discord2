@@ -104,6 +104,11 @@ impl Bucket {
         }
     }
 
+    /// Whether the bucket is empty (it may be in debt).
+    fn over(&self, now: Instant) -> bool {
+        !self.wait(now).is_zero()
+    }
+
     fn take(&self, bytes: usize, now: Instant) {
         let mut state = self.state.lock().unwrap();
         self.refill(&mut state, now);
@@ -132,6 +137,10 @@ impl Buckets {
         }
     }
 }
+
+/// One client's limits, for traffic outside the TCP connections.
+#[derive(Clone)]
+pub struct ClientLimits(Arc<Buckets>);
 
 /// The server's limits and the buckets of the clients connected now.
 pub struct Throttle {
@@ -172,25 +181,45 @@ impl Throttle {
         }
     }
 
-    /// Counts a packet outside the TCP connections (STUN over UDP) against
-    /// the server-wide limits: `received` bytes came in, and answering
-    /// would send `reply` bytes. Returns whether to answer; when the server
-    /// is over a limit the answer is dropped (STUN clients retry).
-    pub fn allow_packet(&self, received: usize, reply: usize) -> bool {
+    // Packets outside the TCP connections (STUN and TURN over UDP) can't
+    // be slowed down, only dropped: when over a limit they are (STUN and
+    // TURN clients, and voice and video, cope with lost packets).
+
+    /// Counts a received packet (from a known client, if given) against
+    /// the upload limits. Returns whether to handle it.
+    pub fn receive_packet(&self, client: Option<&ClientLimits>, bytes: usize) -> bool {
         let now = Instant::now();
+        let buckets = [
+            self.server.upload.as_ref(),
+            client.and_then(|c| c.0.upload.as_ref()),
+        ];
         // What arrived has used the bandwidth already.
-        if let Some(bucket) = &self.server.upload {
-            bucket.take(received, now);
+        for bucket in buckets.into_iter().flatten() {
+            bucket.take(bytes, now);
         }
-        let over =
-            |bucket: &Option<Bucket>| bucket.as_ref().is_some_and(|b| !b.wait(now).is_zero());
-        if over(&self.server.upload) || over(&self.server.download) {
+        buckets.into_iter().flatten().all(|b| !b.over(now))
+    }
+
+    /// Whether a packet may be sent (to a known client, if given) without
+    /// going over the download limits; if so, it is counted.
+    pub fn send_packet(&self, client: Option<&ClientLimits>, bytes: usize) -> bool {
+        let now = Instant::now();
+        let buckets = [
+            self.server.download.as_ref(),
+            client.and_then(|c| c.0.download.as_ref()),
+        ];
+        if buckets.into_iter().flatten().any(|b| b.over(now)) {
             return false;
         }
-        if let Some(bucket) = &self.server.download {
-            bucket.take(reply, now);
+        for bucket in buckets.into_iter().flatten() {
+            bucket.take(bytes, now);
         }
         true
+    }
+
+    /// The limits of the client at `ip`, kept while the result is held.
+    pub fn client_limits(&self, ip: IpAddr) -> ClientLimits {
+        ClientLimits(self.client(ip.to_canonical()))
     }
 
     fn client(&self, ip: IpAddr) -> Arc<Buckets> {
@@ -522,7 +551,8 @@ mod tests {
         );
         let mut answered = 0;
         for _ in 0..100 {
-            answered += throttle.allow_packet(20, 32) as usize;
+            answered +=
+                (throttle.receive_packet(None, 20) && throttle.send_packet(None, 32)) as usize;
         }
         // One second's worth: 1000 bytes of replies (32 each), a few more
         // while the buckets go slightly negative.

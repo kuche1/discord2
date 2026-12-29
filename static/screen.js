@@ -11,10 +11,17 @@
 //   incoming: sharer id -> { pc, stream } for a screen I am watching
 //
 // Every signal carries `pc`: the sender's side, "share" or "view".
+//
+// Connections first try without the TURN server (relays are a scarce
+// server resource, and browsers reserve one for every connection given a
+// TURN server, even if it ends up unused). A connection that fails, or
+// isn't up within CONNECT_TIMEOUT, is rebuilt with TURN on both sides.
 
 const canShareScreen = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
 
-let stunServers = [];
+let iceServers = []; // STUN servers, from the welcome message
+let turnServer = null; // the TURN server and my credentials for it, if any
+const CONNECT_TIMEOUT = 10000;
 let localStream = null;   // my screen, while I am sharing
 const outgoing = new Map();
 const incoming = new Map();
@@ -75,23 +82,26 @@ function updateShareButton() {
 
 // ------------------------------------------------------------ watching
 
-function watch(sharerId) {
+function watch(sharerId, relay = false) {
   if (incoming.has(sharerId)) return;
-  const pc = newPeerConnection(sharerId, "view");
+  const pc = newPeerConnection(sharerId, "view", relay);
   const entry = { pc, stream: null };
   incoming.set(sharerId, entry);
   pc.ontrack = (e) => {
     entry.stream = e.streams[0];
     renderStreams();
   };
-  pc.onconnectionstatechange = () => {
-    if (pc.connectionState === "failed") {
+  onConnectionTrouble(pc, () => {
+    if (incoming.get(sharerId) !== entry) return; // already replaced or stopped
+    stopWatching(sharerId);
+    if (!relay && turnServer) {
+      watch(sharerId, true); // try again through the TURN server
+    } else {
       const name = members.get(sharerId)?.name ?? "someone";
-      addSystemLine(`Could not connect to ${name}'s screen (a TURN server may be needed)`);
-      stopWatching(sharerId);
+      addSystemLine(`Could not connect to ${name}'s screen`);
     }
-  };
-  signal(sharerId, { pc: "view", type: "watch" });
+  });
+  signal(sharerId, { pc: "view", type: "watch", relay });
   renderStreams();
 }
 
@@ -106,9 +116,31 @@ function stopWatching(sharerId, tellSharer = true) {
 
 // ------------------------------------------------------------ signaling
 
-function newPeerConnection(remoteId, side) {
-  const iceServers = stunServers.length ? [{ urls: stunServers }] : [];
-  const pc = new RTCPeerConnection({ iceServers });
+/** The configuration for a new connection, with the TURN server if `relay`. */
+function rtcConfig(relay) {
+  return { iceServers: relay && turnServer ? [...iceServers, turnServer] : iceServers };
+}
+
+/** Calls `onTrouble` once if `pc` fails or isn't connected in time. */
+function onConnectionTrouble(pc, onTrouble) {
+  let done = false;
+  const trouble = () => {
+    if (done || pc.connectionState === "closed") return;
+    done = true;
+    clearTimeout(timer);
+    onTrouble();
+  };
+  const timer = setTimeout(() => {
+    if (pc.connectionState !== "connected") trouble();
+  }, CONNECT_TIMEOUT);
+  pc.addEventListener("connectionstatechange", () => {
+    if (pc.connectionState === "connected") clearTimeout(timer);
+    if (pc.connectionState === "failed") trouble();
+  });
+}
+
+function newPeerConnection(remoteId, side, relay = false) {
+  const pc = new RTCPeerConnection(rtcConfig(relay));
   pc.onicecandidate = (e) => {
     if (e.candidate) signal(remoteId, { pc: side, type: "candidate", candidate: e.candidate.toJSON() });
   };
@@ -135,7 +167,7 @@ async function handleSignal(from, data) {
     if (data.type === "watch") {
       if (!localStream) return;
       outgoing.get(from)?.close();
-      const pc = newPeerConnection(from, "share");
+      const pc = newPeerConnection(from, "share", !!data.relay);
       outgoing.set(from, pc);
       for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
       await pc.setLocalDescription(); // creates the offer
@@ -165,8 +197,9 @@ async function handleSignal(from, data) {
 // -------------------------------------------- hooks called by room.js
 
 /** Connected (or reconnected): member ids are new, so start over. */
-function screenOnWelcome(servers) {
-  stunServers = servers;
+function screenOnWelcome(servers, turn) {
+  iceServers = servers;
+  turnServer = turn;
   closeAllConnections();
   if (localStream) send({ type: "sharing", active: true }); // still sharing after a reconnect
   renderStreams();
