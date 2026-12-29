@@ -24,18 +24,19 @@
     <main>
       <section id="streams" hidden></section>
       <ol id="messages"></ol>
+      <div id="attachments" hidden></div>
       <form id="composer">
-        <button type="button" id="attach" class="icon-button" title="Upload file(s)">
+        <button type="button" id="attach" class="icon-button" title="Attach file(s)">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>
         </button>
         <input type="file" id="file-input" multiple hidden>
-        <button type="button" id="attach-folder" class="icon-button" title="Upload folder">
+        <button type="button" id="attach-folder" class="icon-button" title="Attach folder">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
         </button>
         <input type="file" id="folder-input" webkitdirectory hidden>
         <input id="message-input" placeholder="Message OR drop file(s)" autocomplete="off">
       </form>
-      <div id="drop-overlay" hidden>Drop files or folders to upload</div>
+      <div id="drop-overlay" hidden>Drop files or folders to attach</div>
     </main>
     <aside>
       <h2>Online — <span id="member-count">0</span></h2>

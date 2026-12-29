@@ -120,12 +120,23 @@ struct UploadSpace {
 
 /// Space reserved for one upload; given back when dropped. By then the
 /// upload is either recorded in the database (and counted there) or gone.
-pub struct Reservation<'a> {
-    storage: &'a Storage,
+/// Kept while an uploaded file waits to be sent with a message.
+pub struct Reservation {
+    storage: Arc<Storage>,
     bytes: u64,
 }
 
-impl Drop for Reservation<'_> {
+impl Reservation {
+    /// Gives back what the upload turned out not to need.
+    pub fn shrink_to(&mut self, bytes: u64) {
+        if bytes < self.bytes {
+            self.storage.uploads.lock().unwrap().reserved -= self.bytes - bytes;
+            self.bytes = bytes;
+        }
+    }
+}
+
+impl Drop for Reservation {
     fn drop(&mut self) {
         self.storage.uploads.lock().unwrap().reserved -= self.bytes;
     }
@@ -152,31 +163,22 @@ impl Storage {
 
     // ------------------------------------------------------------ writes
 
-    /// Stores a chat message, first deleting the oldest messages if the
-    /// database would otherwise grow past its limit.
-    pub fn add_chat(
+    /// Stores a message with its text and uploaded files, first deleting
+    /// the oldest messages if the database would otherwise grow past its
+    /// limit.
+    pub fn add_message(
         &self,
         room: &str,
         author: &str,
         text: &str,
+        files: &[FileInfo],
     ) -> Result<(StoredMessage, Deleted), StoreError> {
         let _chat = self.chat.lock().unwrap();
-        let deleted = self.make_room(text.len() as u64 + author.len() as u64)?;
-        let message = self.db.add_chat(room, author, text, now_millis())?;
-        self.wake_if_over_start()?;
-        Ok((message, deleted))
-    }
-
-    /// Records an uploaded file and its message (see [`Storage::add_chat`]).
-    pub fn add_file(
-        &self,
-        room: &str,
-        author: &str,
-        file: &FileInfo,
-    ) -> Result<(StoredMessage, Deleted), StoreError> {
-        let _chat = self.chat.lock().unwrap();
-        let deleted = self.make_room(file.name.len() as u64 + author.len() as u64)?;
-        let message = self.db.add_file(room, author, file, now_millis())?;
+        let file_rows: u64 = files.iter().map(|f| f.name.len() as u64 + 128).sum();
+        let deleted = self.make_room(text.len() as u64 + author.len() as u64 + file_rows)?;
+        let message = self
+            .db
+            .add_message(room, author, text, files, now_millis())?;
         self.wake_if_over_start()?;
         Ok((message, deleted))
     }
@@ -212,7 +214,7 @@ impl Storage {
 
     /// Reserves space for an upload of up to `bytes`, or refuses it if that
     /// would go over the upload limit; the cleanup then frees space at once.
-    pub fn reserve_upload(&self, bytes: u64) -> Result<Reservation<'_>, StorageFull> {
+    pub fn reserve_upload(self: &Arc<Self>, bytes: u64) -> Result<Reservation, StorageFull> {
         let mut space = self.uploads.lock().unwrap();
         let live = self.db.live_upload_bytes().map_err(|e| {
             tracing::error!("failed to measure uploads: {e}");
@@ -230,7 +232,7 @@ impl Storage {
             self.wake.notify_one();
         }
         Ok(Reservation {
-            storage: self,
+            storage: self.clone(),
             bytes,
         })
     }
@@ -420,13 +422,13 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
 
-    fn setup(name: &str, limits: Limits) -> (Storage, PathBuf) {
+    fn setup(name: &str, limits: Limits) -> (Arc<Storage>, PathBuf) {
         let dir =
             std::env::temp_dir().join(format!("discord2-storage-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("uploads")).unwrap();
         let db = Arc::new(Db::open(&dir.join("data.db")).unwrap());
-        (Storage::new(db, dir.join("uploads"), limits), dir)
+        (Arc::new(Storage::new(db, dir.join("uploads"), limits)), dir)
     }
 
     fn limits() -> Limits {
@@ -445,7 +447,9 @@ mod tests {
         let id = format!("{n:02x}").repeat(16);
         std::fs::write(dir.join("uploads").join(&id), vec![0u8; size as usize]).unwrap();
         let info = file_info(id, format!("f{n}"), size, "image/png".into(), false);
-        storage.add_file("room", "x", &info).unwrap();
+        storage
+            .add_message("room", "x", "", &[info.clone()])
+            .unwrap();
         info
     }
 
@@ -456,8 +460,11 @@ mod tests {
         upload(&storage, &dir, 2, 300);
 
         // 600 used: a 300 byte reservation fits, another 300 doesn't.
-        let first = storage.reserve_upload(300).unwrap();
+        let mut first = storage.reserve_upload(300).unwrap();
         assert!(storage.reserve_upload(300).is_err());
+        // The upload turned out smaller: the rest is given back.
+        first.shrink_to(100);
+        assert!(storage.reserve_upload(200).is_ok());
         drop(first);
         assert!(storage.reserve_upload(300).is_ok());
 
@@ -500,7 +507,7 @@ mod tests {
         let text = "x".repeat(2000);
         let mut deleted_any = false;
         for _ in 0..5000 {
-            let (_, deleted) = storage.add_chat("room", "x", &text).unwrap();
+            let (_, deleted) = storage.add_message("room", "x", &text, &[]).unwrap();
             deleted_any |= !deleted.is_empty();
             let usage = storage.chat_usage().unwrap();
             assert!(usage <= limits.chat_max_bytes, "{usage}");
@@ -528,14 +535,17 @@ mod tests {
         let day = DAY_MILLIS;
         storage
             .db
-            .add_chat("room", "x", "3 days old", now - 3 * day)
+            .add_message("room", "x", "3 days old", &[], now - 3 * day)
             .unwrap();
         let file = file_info("ab".repeat(16), "f".into(), 10, "image/png".into(), false);
         storage
             .db
-            .add_file("room", "x", &file, now - day - 1000)
+            .add_message("room", "x", "", &[file], now - day - 1000)
             .unwrap();
-        storage.db.add_chat("room", "x", "new", now).unwrap();
+        storage
+            .db
+            .add_message("room", "x", "new", &[], now)
+            .unwrap();
 
         let deleted = storage.cleanup().unwrap();
         assert_eq!(deleted.messages.len(), 1, "only the 3 day old message");

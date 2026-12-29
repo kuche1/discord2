@@ -94,6 +94,7 @@ function handle(msg) {
       renderMembers();
       screenOnWelcome(...iceServersFrom(msg));
       voiceOnWelcome();
+      attachmentsOnWelcome();
       loadingOlder = false;
       if (oldestMessageId === null) {
         // Nothing shown yet: this is the start of the visible history.
@@ -161,8 +162,8 @@ function handle(msg) {
       // Removed by the server's storage cleanup.
       for (const id of msg.messages) messagesEl.querySelector(`li[data-id="${id}"]`)?.remove();
       for (const id of msg.files) {
-        const li = messagesEl.querySelector(`li[data-file="${id}"]`);
-        if (li) li.replaceWith(buildFileLine({ ...li.message, file: { ...li.message.file, deleted: true } }, li.authorMember));
+        const el = messagesEl.querySelector(`.file[data-file="${id}"]`);
+        if (el) el.replaceWith(buildFile({ ...el.file, deleted: true }));
       }
       break;
     case "error":
@@ -205,8 +206,10 @@ function appendMessage(li) {
   messagesEl.appendChild(li);
   if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
   // Images and videos grow once loaded; stay at the bottom if we were there.
-  const media = li.querySelector(".media");
-  if (media && stick) onMediaSized(media, () => { messagesEl.scrollTop = messagesEl.scrollHeight; });
+  if (!stick) return;
+  for (const media of li.querySelectorAll(".media")) {
+    onMediaSized(media, () => { messagesEl.scrollTop = messagesEl.scrollHeight; });
+  }
 }
 
 function addSystemLine(text) {
@@ -240,12 +243,13 @@ function prependMessages(messages) {
 
   // Media above the view grows when it loads; shift by the same amount.
   for (const li of items) {
-    const media = li.querySelector(".media");
-    if (!media) continue;
-    const height = li.offsetHeight;
-    onMediaSized(media, () => {
-      if (li.offsetTop < messagesEl.scrollTop) messagesEl.scrollTop += li.offsetHeight - height;
-    });
+    let height = li.offsetHeight;
+    for (const media of li.querySelectorAll(".media")) {
+      onMediaSized(media, () => {
+        if (li.offsetTop < messagesEl.scrollTop) messagesEl.scrollTop += li.offsetHeight - height;
+        height = li.offsetHeight;
+      });
+    }
   }
 }
 
@@ -270,9 +274,18 @@ function showBeginning() {
   messagesEl.prepend(li);
 }
 
-function buildMessage(message, authorMember) {
-  if (message.kind === "file") return buildFileLine(message, authorMember);
-  return buildChatLine(message, authorMember);
+/** A message: its text (if any), then its files. */
+function buildMessage({ id, author, text, files, sent_at }, authorMember) {
+  const li = messageItem(author, authorMember, sent_at);
+  li.dataset.id = id;
+  if (text) {
+    const body = document.createElement("div");
+    body.className = "text";
+    body.textContent = text; // textContent, never innerHTML: no HTML injection
+    li.append(body);
+  }
+  for (const file of files) li.append(buildFile(file));
+  return li;
 }
 
 /** Creates a message item with the author and time line filled in. */
@@ -301,24 +314,12 @@ function formatTime(ms) {
   return date.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + time;
 }
 
-function buildChatLine({ id, author, text, sent_at }, authorMember) {
-  const li = messageItem(author, authorMember, sent_at);
-  li.dataset.id = id;
-  const body = document.createElement("div");
-  body.className = "text";
-  body.textContent = text; // textContent, never innerHTML: no HTML injection
-  li.append(body);
-  return li;
-}
-
-function buildFileLine(message, authorMember) {
-  const { author, file, sent_at } = message;
-  const li = messageItem(author, authorMember, sent_at);
-  li.dataset.id = message.id;
-  li.dataset.file = file.id;
-  // Kept so the line can be rebuilt when the file is deleted.
-  li.message = message;
-  li.authorMember = authorMember;
+/** One file of a message: a preview for images, video and audio, and a link. */
+function buildFile(file) {
+  const el = document.createElement("div");
+  el.className = "file";
+  el.dataset.file = file.id;
+  el.file = file; // kept so it can be rebuilt when the file is deleted
 
   if (file.deleted) {
     const card = document.createElement("div");
@@ -330,8 +331,8 @@ function buildFileLine(message, authorMember) {
     note.className = "size";
     note.textContent = "file deleted";
     card.append(name, note);
-    li.append(card);
-    return li;
+    el.append(card);
+    return el;
   }
 
   if (file.kind === "image") {
@@ -343,14 +344,14 @@ function buildFileLine(message, authorMember) {
     img.alt = file.name;
     img.className = "media";
     link.append(img);
-    li.append(link);
+    el.append(link);
   } else if (file.kind === "video" || file.kind === "audio") {
     const media = document.createElement(file.kind);
     media.src = file.url;
     media.controls = true;
     media.preload = "metadata";
     media.className = "media";
-    li.append(media);
+    el.append(media);
   }
 
   const card = document.createElement("div");
@@ -364,8 +365,8 @@ function buildFileLine(message, authorMember) {
   size.className = "size";
   size.textContent = formatSize(file.size);
   card.append(link, size);
-  li.append(card);
-  return li;
+  el.append(card);
+  return el;
 }
 
 function formatSize(bytes) {
@@ -394,85 +395,163 @@ function renderMembers() {
 }
 
 // ------------------------------------------------------------ composer
+//
+// Files are attached to the message being written: they upload in the
+// background (shown as chips above the message box) and appear in the chat
+// only when the message is sent, together with its text.
+
+const MAX_ATTACHMENTS = 10;
+const attachmentsEl = $("attachments");
+/** { name, el, status, xhr (while uploading), id (once uploaded), removed } */
+const attachments = [];
+let sendQueued = false; // Enter was pressed while files were still uploading
 
 $("composer").onsubmit = (e) => {
   e.preventDefault();
-  const text = input.value.trim();
-  if (!text) return;
-  if (send({ type: "chat", text })) input.value = "";
+  if (!input.value.trim() && attachments.length === 0) return;
+  if (attachments.some((a) => !a.id)) {
+    // Sent by updateAttachments once the last upload is done.
+    sendQueued = true;
+    updateAttachments();
+    return;
+  }
+  sendMessage();
 };
+
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && sendQueued) {
+    sendQueued = false;
+    updateAttachments();
+  }
+});
+
+function sendMessage() {
+  sendQueued = false;
+  const text = input.value.trim();
+  const files = attachments.map((a) => a.id);
+  if ((text || files.length > 0) && send({ type: "chat", text, files })) {
+    input.value = "";
+    for (const a of [...attachments]) removeAttachment(a, false);
+  }
+  updateAttachments();
+}
+
+/** Shows or hides the chips, and sends a waiting message once it can. */
+function updateAttachments() {
+  if (sendQueued && attachments.every((a) => a.id)) return sendMessage();
+  attachmentsEl.hidden = attachments.length === 0;
+  attachmentsEl.classList.toggle("queued", sendQueued);
+  input.readOnly = sendQueued; // what is sent is what was there on Enter
+}
+
+function addAttachment(name) {
+  const a = { name, id: null, xhr: null, removed: false };
+  a.el = document.createElement("div");
+  a.el.className = "attachment";
+  const label = document.createElement("span");
+  label.className = "name";
+  label.textContent = name;
+  label.title = name;
+  a.status = document.createElement("span");
+  a.status.className = "status";
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "remove";
+  remove.textContent = "×";
+  remove.title = "Remove";
+  remove.onclick = () => removeAttachment(a, true);
+  a.el.append(label, a.status, remove);
+  attachments.push(a);
+  attachmentsEl.append(a.el);
+  updateAttachments();
+  return a;
+}
+
+/** Takes a file off the message; `discard` deletes it on the server too. */
+function removeAttachment(a, discard) {
+  if (a.removed) return;
+  a.removed = true;
+  attachments.splice(attachments.indexOf(a), 1);
+  a.el.remove();
+  if (a.xhr) a.xhr.abort();
+  else if (a.id && discard) send({ type: "discard", file: a.id });
+  updateAttachments();
+}
+
+function attachmentFailed(a, reason) {
+  addSystemLine(`Can't attach ${a.name}: ${reason}`);
+  if (sendQueued) addSystemLine("The message was not sent.");
+  sendQueued = false;
+  a.xhr = null;
+  removeAttachment(a, false);
+}
+
+/** Whether another file of `size` bytes may be attached; says why not. */
+function canAttach(name, size) {
+  let reason = null;
+  if (!myToken || !ws || ws.readyState !== WebSocket.OPEN) reason = "not connected";
+  else if (size === 0) reason = "the file is empty";
+  else if (maxUploadBytes && size > maxUploadBytes) {
+    reason = `it is ${formatSize(size)}, the limit is ${formatSize(maxUploadBytes)}`;
+  } else if (attachments.length >= MAX_ATTACHMENTS) {
+    reason = `a message can have at most ${MAX_ATTACHMENTS} files`;
+  }
+  if (reason) addSystemLine(`Can't attach ${name}: ${reason}`);
+  return !reason;
+}
+
+/** Called on (re)joining: files uploaded before were dropped by the server. */
+function attachmentsOnWelcome() {
+  if (attachments.length === 0) return;
+  for (const a of [...attachments]) removeAttachment(a, false);
+  sendQueued = false;
+  updateAttachments();
+  addSystemLine("The connection dropped, so the attached files were lost: attach them again.");
+}
 
 // ------------------------------------------------------------- uploads
 
-function uploadFile(file) {
-  if (!myToken || !ws || ws.readyState !== WebSocket.OPEN) {
-    addSystemLine(`Can't upload ${file.name}: not connected`);
-    return;
-  }
-  if (file.size === 0) {
-    addSystemLine(`Can't upload ${file.name}: the file is empty`);
-    return;
-  }
-  if (maxUploadBytes && file.size > maxUploadBytes) {
-    addSystemLine(`Can't upload ${file.name}: it is ${formatSize(file.size)}, ` +
-                  `the limit is ${formatSize(maxUploadBytes)}`);
-    return;
-  }
+function attachFile(file) {
+  if (!canAttach(file.name, file.size)) return;
+  uploadAttachment(addAttachment(file.name), file);
+}
 
-  // A progress line that goes away when the upload ends. The file itself
-  // appears in the chat when the server announces it to everyone.
-  const li = document.createElement("li");
-  li.className = "system upload";
-  const label = document.createElement("span");
-  const cancel = document.createElement("button");
-  cancel.textContent = "Cancel";
-  cancel.className = "link-button";
-  li.append(label, cancel);
-  appendMessage(li);
+function attachFiles(files) {
+  for (const file of files) attachFile(file);
+}
 
+function uploadAttachment(a, file) {
   const form = new FormData();
   form.append("file", file);
 
   // XMLHttpRequest rather than fetch, because it reports upload progress.
   const xhr = new XMLHttpRequest();
+  a.xhr = xhr;
   xhr.open("POST", `/api/rooms/${encodeURIComponent(room)}/files`);
   xhr.setRequestHeader("X-Member-Token", myToken);
   xhr.upload.onprogress = (e) => {
-    if (e.lengthComputable) {
-      label.textContent = `Uploading ${file.name}… ${Math.floor((e.loaded / e.total) * 100)}%`;
-    }
+    if (e.lengthComputable) a.status.textContent = `${Math.floor((e.loaded / e.total) * 100)}%`;
   };
   xhr.onload = () => {
-    li.remove();
-    if (xhr.status !== 200) {
-      addSystemLine(`Upload of ${file.name} failed: ${xhr.responseText || xhr.status}`);
-    }
+    if (a.removed) return;
+    if (xhr.status !== 200) return attachmentFailed(a, xhr.responseText || `error ${xhr.status}`);
+    a.xhr = null;
+    a.id = JSON.parse(xhr.responseText).id;
+    a.status.textContent = formatSize(file.size);
+    a.el.classList.add("ready");
+    updateAttachments();
   };
-  xhr.onerror = () => {
-    li.remove();
-    addSystemLine(`Upload of ${file.name} failed: network error`);
-  };
-  xhr.onabort = () => {
-    li.remove();
-    addSystemLine(`Upload of ${file.name} cancelled`);
-  };
-  cancel.onclick = () => xhr.abort();
-
-  label.textContent = `Uploading ${file.name}… 0%`;
+  xhr.onerror = () => { if (!a.removed) attachmentFailed(a, "network error"); };
+  a.status.textContent = "0%";
   xhr.send(form);
 }
 
-function uploadFiles(files) {
-  for (const file of files) uploadFile(file);
-}
-
-/** Zips a folder in the browser and uploads it as `<name>.zip`. */
-async function uploadFolder(name, getEntries) {
+/** Zips a folder in the browser and attaches it as `<name>.zip`. */
+async function attachFolder(name, getEntries) {
   const zipName = `${name}.zip`;
-  const li = document.createElement("li");
-  li.className = "system upload";
-  li.textContent = `Preparing ${zipName}…`;
-  appendMessage(li);
+  if (!canAttach(zipName, 1)) return;
+  const a = addAttachment(zipName);
+  a.status.textContent = "zipping…";
   try {
     const entries = await getEntries();
     const total = entries.reduce((sum, e) => sum + (e.file ? e.file.size : 0), 0);
@@ -481,13 +560,15 @@ async function uploadFolder(name, getEntries) {
       throw new Error(`it is ${formatSize(total)}, the limit is ${formatSize(maxUploadBytes)}`);
     }
     const blob = await buildZip(entries, (done, all) => {
-      if (all > 0) li.textContent = `Preparing ${zipName}… ${Math.floor((done / all) * 100)}%`;
+      if (all > 0) a.status.textContent = `zipping ${Math.floor((done / all) * 100)}%`;
     });
-    li.remove();
-    uploadFile(new File([blob], zipName, { type: "application/zip" }));
+    if (a.removed) return;
+    if (maxUploadBytes && blob.size > maxUploadBytes) {
+      throw new Error(`it is ${formatSize(blob.size)}, the limit is ${formatSize(maxUploadBytes)}`);
+    }
+    uploadAttachment(a, new File([blob], zipName, { type: "application/zip" }));
   } catch (e) {
-    li.remove();
-    addSystemLine(`Can't upload ${zipName}: ${e.message}`);
+    if (!a.removed) attachmentFailed(a, e.message);
   }
 }
 
@@ -495,7 +576,7 @@ async function uploadFolder(name, getEntries) {
 const fileInput = $("file-input");
 $("attach").onclick = () => fileInput.click();
 fileInput.onchange = () => {
-  uploadFiles(fileInput.files);
+  attachFiles(fileInput.files);
   fileInput.value = ""; // so picking the same file again still triggers
 };
 
@@ -507,14 +588,14 @@ folderInput.onchange = () => {
   folderInput.value = "";
   if (files.length === 0) return; // an empty folder: the browser gives us nothing
   const name = files[0].webkitRelativePath.split("/")[0] || "folder";
-  uploadFolder(name, async () => entriesFromPickedFolder(files));
+  attachFolder(name, async () => entriesFromPickedFolder(files));
 };
 
 // Pasting files (e.g. a screenshot) into the message box.
 input.addEventListener("paste", (e) => {
   if (e.clipboardData.files.length > 0) {
     e.preventDefault();
-    uploadFiles(e.clipboardData.files);
+    attachFiles(e.clipboardData.files);
   }
 });
 
@@ -546,10 +627,10 @@ document.addEventListener("drop", (e) => {
     if (item.kind !== "file") continue;
     const entry = item.webkitGetAsEntry ? item.webkitGetAsEntry() : null;
     if (entry && entry.isDirectory) {
-      uploadFolder(entry.name, () => entriesFromDirectory(entry));
+      attachFolder(entry.name, () => entriesFromDirectory(entry));
     } else {
       const file = item.getAsFile();
-      if (file) uploadFile(file);
+      if (file) attachFile(file);
     }
   }
 });

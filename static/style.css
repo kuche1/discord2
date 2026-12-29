@@ -178,7 +178,40 @@ audio.media { width: min(400px, 100%); }
 .file-card .size { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .file-card.deleted .name { color: var(--muted); text-decoration: line-through; overflow-wrap: anywhere; }
 
-#messages li.upload { display: flex; gap: 10px; align-items: baseline; }
+#attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 0 16px 8px;
+}
+#attachments[hidden] { display: none; }
+#attachments.queued::after {
+  content: "Sends when the uploads finish (Esc to cancel)";
+  color: var(--muted);
+  font-size: 12px;
+}
+.attachment {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  max-width: 280px;
+  padding: 4px 4px 4px 10px;
+  background: var(--panel);
+  border-radius: 4px;
+  font-size: 13px;
+}
+.attachment .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment .status { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.attachment:not(.ready) .name { color: var(--muted); }
+.attachment .remove {
+  background: none;
+  color: var(--muted);
+  padding: 0 6px;
+  font-size: 16px;
+  line-height: 1;
+}
+.attachment .remove:hover { color: var(--text); }
 .link-button {
   background: none;
   color: #00a8fc;

@@ -10,7 +10,10 @@
 //! everything else is served as a download, and every file response carries
 //! `nosniff` and a sandboxing Content-Security-Policy.
 
-use std::{path::Path as FsPath, sync::Arc};
+use std::{
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+};
 
 use axum::{
     Extension, Json,
@@ -24,7 +27,11 @@ use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use crate::{AppState, is_valid_room_name, storage::StorageFull, throttle::ClientIp};
+use crate::{
+    AppState, is_valid_room_name,
+    storage::{Reservation, StorageFull},
+    throttle::ClientIp,
+};
 
 const MAX_FILE_NAME_CHARS: usize = 200;
 
@@ -111,7 +118,7 @@ pub async fn upload(
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
         .unwrap_or(state.max_upload_bytes)
         .min(state.max_upload_bytes);
-    let _reservation = match state.storage.reserve_upload(max_bytes) {
+    let mut reservation = match state.storage.reserve_upload(max_bytes) {
         Ok(reservation) => reservation,
         Err(StorageFull) => {
             return (
@@ -151,14 +158,46 @@ pub async fn upload(
         .essence_str()
         .to_owned();
     let info = file_info(id, name, size, mime, false);
+    reservation.shrink_to(size);
 
-    if let Err(e) = state.rooms.post_file(&room, &uploader, &info) {
-        tracing::error!("failed to record upload: {e}");
-        let _ = tokio::fs::remove_file(&data_path).await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    // It waits for the uploader to send it with a message.
+    let pending = PendingFile {
+        info: info.clone(),
+        path: data_path,
+        _reservation: reservation,
+        sent: false,
+    };
+    if let Err(reason) = state.rooms.add_pending(&room, token, pending) {
+        return (StatusCode::CONFLICT, reason).into_response();
     }
     tracing::info!(room, member = uploader.id, %ip, file = info.id, size, name = %info.name, "uploaded");
     Json(info).into_response()
+}
+
+/// An uploaded file waiting to be sent with a message. It keeps its space
+/// reserved, and is deleted from disk if it is never sent (e.g. its
+/// uploader leaves first).
+pub struct PendingFile {
+    pub info: FileInfo,
+    path: PathBuf,
+    _reservation: Reservation,
+    sent: bool,
+}
+
+impl PendingFile {
+    /// The file is now part of a stored message: keep it on disk. Its
+    /// space is counted by the database from now on.
+    pub fn sent(mut self) {
+        self.sent = true;
+    }
+}
+
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Streams a multipart field to disk and returns its size.

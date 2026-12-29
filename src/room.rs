@@ -11,7 +11,7 @@
 //! members of the same room, without looking inside them.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{
         Arc, Mutex,
@@ -35,9 +35,9 @@ use tokio::sync::mpsc;
 use crate::{
     AppState,
     db::{Deleted, Page, StoredMessage},
-    files::FileInfo,
+    files::{FileInfo, PendingFile},
     is_valid_room_name,
-    storage::{Storage, StoreError},
+    storage::Storage,
     throttle::ClientIp,
     turn,
 };
@@ -49,6 +49,9 @@ const MAX_NAME_CHARS: usize = 32;
 const HISTORY_ON_JOIN: usize = 50;
 /// How many older messages are sent per "load more" request.
 const HISTORY_PAGE: usize = 50;
+/// Most files one message can have, and most uploaded files one member
+/// can have waiting to be sent.
+const MAX_FILES_PER_MESSAGE: usize = 10;
 /// Large enough for WebRTC session descriptions, which can be several KiB.
 /// Raised automatically if the chat message limit needs more.
 const MIN_WS_MESSAGE_BYTES: usize = 64 * 1024;
@@ -78,6 +81,8 @@ struct Member {
     /// Whether this member is currently sharing their screen.
     sharing: bool,
     voice: Voice,
+    /// Files they uploaded that wait to be sent with a message, by id.
+    pending: HashMap<String, PendingFile>,
     tx: mpsc::Sender<Utf8Bytes>,
 }
 
@@ -186,22 +191,20 @@ enum ServerMsg<'a> {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClientMsg {
+    /// A message: text, files uploaded for it (by id, in order), or both.
     Chat {
         text: String,
+        #[serde(default)]
+        files: Vec<String>,
     },
     /// Send me the messages older than message id `before`.
-    History {
-        before: i64,
-    },
+    History { before: i64 },
+    /// Delete a file I uploaded but no longer want to send.
+    Discard { file: String },
     /// I started or stopped sharing my screen.
-    Sharing {
-        active: bool,
-    },
+    Sharing { active: bool },
     /// I joined or left voice chat, or (un)muted.
-    Voice {
-        active: bool,
-        muted: bool,
-    },
+    Voice { active: bool, muted: bool },
     /// Pass `data` on to member `to` in the same room.
     Signal {
         to: MemberId,
@@ -305,6 +308,7 @@ impl Rooms {
             token: token.clone(),
             sharing: false,
             voice: Voice::default(),
+            pending: HashMap::new(),
             tx,
         };
         room.members.insert(me.id, member);
@@ -381,27 +385,23 @@ impl Rooms {
             })
     }
 
-    /// Stores the message sharing an uploaded file and sends it to everyone
-    /// in the room.
-    pub fn post_file(
+    /// Keeps an uploaded file until its uploader (the member holding
+    /// `token`) sends it with a message.
+    pub fn add_pending(
         &self,
         room_name: &str,
-        from: &MemberInfo,
-        file: &FileInfo,
-    ) -> Result<(), StoreError> {
-        // Held while storing, so messages reach everyone in the order of their ids.
-        let rooms = self.rooms.lock().unwrap();
-        let (message, deleted) = self.storage.add_file(room_name, &from.name, file)?;
-        announce_deleted(&rooms, &deleted);
-        if let Some(room) = rooms.get(room_name) {
-            room.broadcast(
-                &ServerMsg::Message {
-                    message: &message,
-                    author_member: from.id,
-                },
-                None,
-            );
+        token: &str,
+        file: PendingFile,
+    ) -> Result<(), &'static str> {
+        let mut rooms = self.rooms.lock().unwrap();
+        let member = rooms
+            .get_mut(room_name)
+            .and_then(|room| room.members.values_mut().find(|m| m.token == token))
+            .ok_or("you left the room before the upload finished")?;
+        if member.pending.len() >= MAX_FILES_PER_MESSAGE {
+            return Err("too many files waiting to be sent");
         }
+        member.pending.insert(file.info.id.clone(), file);
         Ok(())
     }
 
@@ -423,21 +423,46 @@ impl Rooms {
         };
 
         match msg {
-            ClientMsg::Chat { text } => {
+            ClientMsg::Chat { text, files } => {
                 let text = text.trim();
-                if text.is_empty() {
+                if text.is_empty() && files.is_empty() {
                     return;
                 }
                 if text.chars().count() > self.max_message_chars {
                     return reply_error(room, "message too long");
                 }
-                let (message, deleted) = match self.storage.add_chat(room_name, &me.name, text) {
-                    Ok(stored) => stored,
-                    Err(e) => {
-                        tracing::error!(room = room_name, "failed to store message: {e}");
-                        return reply_error(room, "could not save the message");
-                    }
+                if files.len() > MAX_FILES_PER_MESSAGE {
+                    return reply_error(room, "too many files in one message");
+                }
+                let Some(member) = room.members.get_mut(&me.id) else {
+                    return;
                 };
+                let unique: HashSet<&String> = files.iter().collect();
+                if unique.len() != files.len()
+                    || !files.iter().all(|id| member.pending.contains_key(id))
+                {
+                    return reply_error(room, "a file of the message is missing; attach it again");
+                }
+                let attached: Vec<PendingFile> = files
+                    .iter()
+                    .filter_map(|id| member.pending.remove(id))
+                    .collect();
+                let infos: Vec<FileInfo> = attached.iter().map(|f| f.info.clone()).collect();
+                let (message, deleted) =
+                    match self.storage.add_message(room_name, &me.name, text, &infos) {
+                        Ok(stored) => stored,
+                        Err(e) => {
+                            tracing::error!(room = room_name, "failed to store message: {e}");
+                            // Keep the files, so sending can be tried again.
+                            for file in attached {
+                                member.pending.insert(file.info.id.clone(), file);
+                            }
+                            return reply_error(room, "could not save the message");
+                        }
+                    };
+                for file in attached {
+                    file.sent();
+                }
                 announce_deleted(rooms, &deleted);
                 let Some(room) = rooms.get(room_name) else {
                     return;
@@ -449,6 +474,12 @@ impl Rooms {
                     },
                     None,
                 );
+            }
+            ClientMsg::Discard { file } => {
+                // Dropping it deletes it from disk and frees its space.
+                if let Some(member) = room.members.get_mut(&me.id) {
+                    member.pending.remove(&file);
+                }
             }
             ClientMsg::History { before } => {
                 let page =
