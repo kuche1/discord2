@@ -1,6 +1,6 @@
 //! Proof of work, paid in advance: browsers solve puzzles in the background
-//! and deposit them as points in their pool; joining a room, each message,
-//! upload and download then spends points at once. Automating any of them
+//! and deposit them as quota in their pool; joining a room, each message,
+//! upload and download then spends quota at once. Automating any of them
 //! takes real computing power, while people rarely wait.
 //!
 //! The puzzle (see the `pow` crate): find a nonce whose Argon2id hash,
@@ -8,12 +8,12 @@
 //! number of attempts it should take. Each attempt needs `memory_kib` of
 //! memory, which takes away most of a graphics card's advantage. We check a
 //! single attempt (about 1 ms at 4 MiB). A solved puzzle is worth its
-//! number of attempts in points.
+//! number of attempts in quota.
 //!
 //! A pool belongs to whoever knows its id, which browsers make up and keep
 //! (so it survives reloads and is shared by a browser's tabs). So that
-//! points can't be saved up for a flood, a pool holds at most `max_points`
-//! and slowly loses its points over time. Pools are kept in memory only.
+//! quota can't be saved up for a flood, a pool holds at most `max_quota`
+//! and slowly loses its quota over time. Pools are kept in memory only.
 //!
 //! Challenges are signed rather than stored: one carries its difficulty
 //! and its expiry time, and the signature proves we made it. Answered ones
@@ -36,7 +36,7 @@ use crate::{
     turn::{hex, random_bytes, unix_secs},
 };
 
-/// Attempts (and so points) per puzzle: about half a second to a second on
+/// Attempts (and so quota) per puzzle: about half a second to a second on
 /// a 4 core laptop. Bigger means fewer checks for us, but coarser progress.
 pub const PUZZLE_ATTEMPTS: u64 = 1000;
 /// How long a challenge may take to be solved and deposited.
@@ -56,11 +56,11 @@ const MIB: u64 = 1024 * 1024;
 pub struct Settings {
     pub memory_kib: u32,
     pub costs: Costs,
-    pub max_points: u64,
+    pub max_quota: u64,
     pub decay_percent_per_hour: f64,
 }
 
-/// What each action costs, in points.
+/// What each action costs, in quota.
 #[derive(Clone, Debug, Serialize)]
 pub struct Costs {
     pub join: u64,
@@ -92,7 +92,7 @@ pub struct Challenges {
 }
 
 struct Pool {
-    points: f64,
+    quota: f64,
     updated: Instant,
 }
 
@@ -105,10 +105,10 @@ pub struct Challenge {
     pub memory_kib: u32,
 }
 
-/// Not enough points for something.
+/// Not enough quota for something.
 #[derive(Debug, PartialEq)]
 pub struct Short {
-    pub points: u64,
+    pub quota: u64,
     pub cost: u64,
 }
 
@@ -128,11 +128,11 @@ impl Challenges {
         &self.settings.costs
     }
 
-    pub fn max_points(&self) -> u64 {
-        self.settings.max_points
+    pub fn max_quota(&self) -> u64 {
+        self.settings.max_quota
     }
 
-    /// A puzzle to solve for points.
+    /// A puzzle to solve for quota.
     pub fn issue(&self) -> Challenge {
         let memory_kib = self.settings.memory_kib;
         let expires = unix_secs() + LIFETIME_SECS;
@@ -145,8 +145,8 @@ impl Challenges {
         }
     }
 
-    /// Checks a solved puzzle from `ip` and adds its points to `pool`
-    /// (up to the maximum). Returns the pool's points, or why the answer is
+    /// Checks a solved puzzle from `ip` and adds its quota to `pool`
+    /// (up to the maximum). Returns the pool's quota, or why the answer is
     /// refused.
     pub async fn deposit(
         self: &Arc<Self>,
@@ -201,61 +201,61 @@ impl Challenges {
         let mut pools = self.pools.lock().unwrap();
         let now = Instant::now();
         if pools.len() >= SWEEP_AT {
-            pools.retain(|_, p| self.points_at(p, now) >= 1.0);
+            pools.retain(|_, p| self.quota_at(p, now) >= 1.0);
         }
         let entry = pools.entry(pool.to_owned()).or_insert(Pool {
-            points: 0.0,
+            quota: 0.0,
             updated: now,
         });
-        let points = self.points_at(entry, now) + parsed.attempts as f64;
-        entry.points = points.min(self.settings.max_points as f64);
+        let quota = self.quota_at(entry, now) + parsed.attempts as f64;
+        entry.quota = quota.min(self.settings.max_quota as f64);
         entry.updated = now;
-        Ok(entry.points as u64)
+        Ok(entry.quota as u64)
     }
 
-    /// The points in `pool` now.
-    pub fn points(&self, pool: &str) -> u64 {
+    /// The quota in `pool` now.
+    pub fn quota(&self, pool: &str) -> u64 {
         let pools = self.pools.lock().unwrap();
         pools
             .get(pool)
-            .map_or(0, |p| self.points_at(p, Instant::now()) as u64)
+            .map_or(0, |p| self.quota_at(p, Instant::now()) as u64)
     }
 
-    /// Takes `cost` points from `pool`; returns what is left.
+    /// Takes `cost` quota from `pool`; returns what is left.
     pub fn spend(&self, pool: &str, cost: u64) -> Result<u64, Short> {
         let mut pools = self.pools.lock().unwrap();
         let now = Instant::now();
         let Some(entry) = pools.get_mut(pool) else {
-            return Err(Short { points: 0, cost });
+            return Err(Short { quota: 0, cost });
         };
-        let points = self.points_at(entry, now);
-        if points < cost as f64 {
+        let quota = self.quota_at(entry, now);
+        if quota < cost as f64 {
             return Err(Short {
-                points: points as u64,
+                quota: quota as u64,
                 cost,
             });
         }
-        entry.points = points - cost as f64;
+        entry.quota = quota - cost as f64;
         entry.updated = now;
-        Ok(entry.points as u64)
+        Ok(entry.quota as u64)
     }
 
-    /// Gives points back, e.g. for an upload refused before it started.
-    pub fn refund(&self, pool: &str, points: u64) {
+    /// Gives quota back, e.g. for an upload refused before it started.
+    pub fn refund(&self, pool: &str, quota: u64) {
         let mut pools = self.pools.lock().unwrap();
         let now = Instant::now();
         if let Some(entry) = pools.get_mut(pool) {
-            let total = self.points_at(entry, now) + points as f64;
-            entry.points = total.min(self.settings.max_points as f64);
+            let total = self.quota_at(entry, now) + quota as f64;
+            entry.quota = total.min(self.settings.max_quota as f64);
             entry.updated = now;
         }
     }
 
-    /// A pool's points at `now`, after fading since it last changed.
-    fn points_at(&self, pool: &Pool, now: Instant) -> f64 {
+    /// A pool's quota at `now`, after fading since it last changed.
+    fn quota_at(&self, pool: &Pool, now: Instant) -> f64 {
         let hours = now.saturating_duration_since(pool.updated).as_secs_f64() / 3600.0;
         let keep = 1.0 - self.settings.decay_percent_per_hour / 100.0;
-        pool.points * keep.max(0.0).powf(hours)
+        pool.quota * keep.max(0.0).powf(hours)
     }
 
     /// A download link's proof that `ip` paid for `file`: works for an
@@ -348,11 +348,11 @@ pub const JOIN_PAY_TIMEOUT: Duration = Duration::from_secs(180);
 mod tests {
     use super::*;
 
-    fn challenges(max_points: u64) -> Arc<Challenges> {
-        with_decay(max_points, 0.0)
+    fn challenges(max_quota: u64) -> Arc<Challenges> {
+        with_decay(max_quota, 0.0)
     }
 
-    fn with_decay(max_points: u64, decay_percent_per_hour: f64) -> Arc<Challenges> {
+    fn with_decay(max_quota: u64, decay_percent_per_hour: f64) -> Arc<Challenges> {
         Arc::new(Challenges::new(Settings {
             memory_kib: 64,
             costs: Costs {
@@ -363,7 +363,7 @@ mod tests {
                 download: 200,
                 download_per_mb: 50,
             },
-            max_points,
+            max_quota,
             decay_percent_per_hour,
         }))
     }
@@ -380,9 +380,9 @@ mod tests {
     const POOL: &str = "0123456789abcdef0123456789abcdef";
 
     #[tokio::test]
-    async fn solved_puzzles_become_points_to_spend() {
+    async fn solved_puzzles_become_quota_to_spend() {
         let challenges = challenges(2500);
-        assert_eq!(challenges.points(POOL), 0);
+        assert_eq!(challenges.quota(POOL), 0);
         for expected in [1000, 2000, 2500] {
             let c = challenges.issue();
             let nonce = solve(&c);
@@ -396,12 +396,12 @@ mod tests {
         assert_eq!(
             challenges.spend(POOL, 1500),
             Err(Short {
-                points: 1000,
+                quota: 1000,
                 cost: 1500
             })
         );
         challenges.refund(POOL, 100);
-        assert_eq!(challenges.points(POOL), 1100);
+        assert_eq!(challenges.quota(POOL), 1100);
         // Another pool has nothing.
         assert!(
             challenges
@@ -464,16 +464,16 @@ mod tests {
     }
 
     #[test]
-    fn points_slowly_fade() {
+    fn quota_slowly_fades() {
         let challenges = with_decay(100_000, 10.0);
         let pool = Pool {
-            points: 1000.0,
+            quota: 1000.0,
             updated: Instant::now(),
         };
         let later = |hours: u64| pool.updated + Duration::from_secs(hours * 3600);
-        assert_eq!(challenges.points_at(&pool, later(0)).round(), 1000.0);
-        assert_eq!(challenges.points_at(&pool, later(1)).round(), 900.0);
-        assert_eq!(challenges.points_at(&pool, later(2)).round(), 810.0);
+        assert_eq!(challenges.quota_at(&pool, later(0)).round(), 1000.0);
+        assert_eq!(challenges.quota_at(&pool, later(1)).round(), 900.0);
+        assert_eq!(challenges.quota_at(&pool, later(2)).round(), 810.0);
     }
 
     #[test]

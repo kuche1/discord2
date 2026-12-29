@@ -99,15 +99,15 @@ function send(msg) {
 function handle(msg) {
   switch (msg.type) {
     case "pay": {
-      // Joining costs points (see points.js): proof that this is a
+      // Joining costs quota (see quota.js): proof that this is a
       // person's browser and not a script opening connections in bulk.
       const socket = ws;
       const signal = connection.signal;
       setStatus("Joining…");
       (async () => {
-        pointsOn = true;
-        await refreshPoints(signal);
-        await takePoints(msg.cost, signal); // progress shows in the points panel
+        quotaOn = true;
+        await refreshQuota(signal);
+        await takeQuota(msg.cost, signal); // progress shows in the quota panel
         if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         socket.send(JSON.stringify({ type: "pay", pool: POOL_ID }));
         setStatus("Joining…");
@@ -116,8 +116,8 @@ function handle(msg) {
       });
       break;
     }
-    case "points":
-      setPoints(msg.points);
+    case "quota":
+      setQuota(msg.quota);
       break;
     case "refused":
       notLetIn = msg.reason;
@@ -125,7 +125,7 @@ function handle(msg) {
     case "welcome":
       joined = true;
       setStatus("");
-      pointsOnWelcome(msg.points, connection.signal);
+      quotaOnWelcome(msg.quota, connection.signal);
       retryFileUnlocks();
       myId = msg.you.id;
       myToken = msg.token;
@@ -464,26 +464,26 @@ function retryFileUnlocks() {
 const unlockedFiles = new Map();
 
 /**
- * The address to download a file with: paid for with points (more for
+ * The address to download a file with: paid for with quota (more for
  * bigger files), it works from this browser's address for an hour.
  */
 function unlockFile(file) {
-  if (!pointsOn) return Promise.resolve(file.url);
+  if (!quotaOn) return Promise.resolve(file.url);
   const known = unlockedFiles.get(file.id);
   if (known && Date.now() - known.at < 50 * 60 * 1000) return known.url;
   const signal = connection.signal;
   const url = (async () => {
-    await takePoints(downloadCost(file.size), signal, { urgent: false });
+    await takeQuota(downloadCost(file.size), signal, { urgent: false });
     const response = await fetch(
       `/api/rooms/${encodeURIComponent(room)}/files/${file.id}/unlock`,
       { method: "POST", headers: { "X-Member-Token": myToken }, signal },
     );
     if (!response.ok) {
-      await refreshPoints(signal).catch(() => {});
+      await refreshQuota(signal).catch(() => {});
       throw new Error((await response.text()) || `error ${response.status}`);
     }
     const unlocked = await response.json();
-    setPoints(unlocked.points);
+    setQuota(unlocked.quota);
     return unlocked.url;
   })();
   unlockedFiles.set(file.id, { at: Date.now(), url });
@@ -533,8 +533,8 @@ const unconfirmed = [];
 $("composer").onsubmit = (e) => {
   e.preventDefault();
   if (!input.value.trim() && attachments.length === 0) return;
-  if (attachments.some((a) => !a.id) || !messagePointsReady()) {
-    // Sent by updateAttachments once the uploads are done and the points there.
+  if (attachments.some((a) => !a.id) || !messageQuotaReady()) {
+    // Sent by updateAttachments once the uploads are done and the quota there.
     sendQueued = true;
     updateAttachments();
     return;
@@ -542,21 +542,21 @@ $("composer").onsubmit = (e) => {
   sendMessage();
 };
 
-// Each message costs points (see points.js), usually already there.
-let gettingMessagePoints = false;
+// Each message costs quota (see quota.js), usually already there.
+let gettingMessageQuota = false;
 
-/** Whether there are points for a message; if not, gets them, then sends. */
-function messagePointsReady() {
-  if (!pointsOn || points >= costs.message) return true;
-  if (!gettingMessagePoints) {
-    gettingMessagePoints = true;
-    waitForPoints(costs.message, connection.signal)
+/** Whether there are quota for a message; if not, gets them, then sends. */
+function messageQuotaReady() {
+  if (!quotaOn || quota >= costs.message) return true;
+  if (!gettingMessageQuota) {
+    gettingMessageQuota = true;
+    waitForQuota(costs.message, connection.signal)
       .then(() => {
-        gettingMessagePoints = false;
+        gettingMessageQuota = false;
         updateAttachments();
       })
       .catch((e) => {
-        gettingMessagePoints = false;
+        gettingMessageQuota = false;
         if (sendQueued && e.name !== "AbortError") {
           sendQueued = false;
           addSystemLine(`Not sent: ${e.message}.`);
@@ -572,7 +572,7 @@ function sendMessage() {
   const text = input.value.trim();
   const files = attachments.map((a) => a.id);
   if ((text || files.length > 0) && send({ type: "chat", text, files })) {
-    if (pointsOn) points -= costs.message; // the server confirms with "points" 
+    if (quotaOn) quota -= costs.message; // the server confirms with "quota" 
     unconfirmed.push({ text, files: attachments.map(({ id, name, size }) => ({ id, name, size })) });
     input.value = "";
     for (const a of [...attachments]) removeAttachment(a, false);
@@ -587,7 +587,7 @@ function giveBack(sent, { reason, retry_after_ms, files_kept }) {
   } else {
     addSystemLine(`Not sent: ${reason}.`);
   }
-  if (reason === "not enough points") refreshPoints().catch(() => {}); // e.g. spent in another tab
+  if (reason === "not enough quota") refreshQuota().catch(() => {}); // e.g. spent in another tab
   if (!sent) return;
   if (sent.text) input.value = input.value ? `${sent.text} ${input.value}` : sent.text;
   if (files_kept) {
@@ -611,7 +611,7 @@ function giveBack(sent, { reason, retry_after_ms, files_kept }) {
 
 /** Shows or hides the chips, and sends a waiting message once it can. */
 function updateAttachments() {
-  if (sendQueued && attachments.every((a) => a.id) && messagePointsReady()) return sendMessage();
+  if (sendQueued && attachments.every((a) => a.id) && messageQuotaReady()) return sendMessage();
   attachmentsEl.hidden = attachments.length === 0 && !sendQueued;
   attachmentsEl.classList.toggle("queued", sendQueued);
   input.readOnly = sendQueued; // what is sent is what was there on Enter
@@ -695,14 +695,14 @@ function attachFiles(files) {
 }
 
 async function uploadAttachment(a, file) {
-  // Paid with points, more for bigger files. The server charges by the
+  // Paid with quota, more for bigger files. The server charges by the
   // request's size, a little more than the file's.
   const headers = { "X-Member-Token": myToken };
   a.abort = new AbortController();
-  a.status.textContent = "earning points…";
+  a.status.textContent = "filling quota…";
   try {
-    await takePoints(uploadCost(file.size + 64 * 1024), a.abort.signal, {
-      onProgress: (p) => { a.status.textContent = `earning points ${p}%`; },
+    await takeQuota(uploadCost(file.size + 64 * 1024), a.abort.signal, {
+      onProgress: (p) => { a.status.textContent = `filling quota ${p}%`; },
     });
   } catch (e) {
     if (!a.removed) attachmentFailed(a, e.message);
@@ -724,11 +724,11 @@ async function uploadAttachment(a, file) {
   xhr.onload = () => {
     if (a.removed) return;
     if (xhr.status !== 200) {
-      refreshPoints().catch(() => {});
+      refreshQuota().catch(() => {});
       return attachmentFailed(a, xhr.responseText || `error ${xhr.status}`);
     }
-    const left = xhr.getResponseHeader("X-Points");
-    if (left !== null) setPoints(Number(left));
+    const left = xhr.getResponseHeader("X-Quota");
+    if (left !== null) setQuota(Number(left));
     a.xhr = null;
     a.id = JSON.parse(xhr.responseText).id;
     a.size = file.size;

@@ -129,13 +129,13 @@ pub async fn upload(
         }
     };
 
-    // Paid from the uploader's points by size (see challenge.rs); the
+    // Paid from the uploader's quota by size (see challenge.rs); the
     // request is a little bigger than the file, which browsers allow for.
-    let mut points_left = None;
+    let mut quota_left = None;
     if let (Some(challenges), Some(pool)) = (&state.challenges, &uploader.pool) {
         match challenges.spend(pool, challenges.costs().upload(max_bytes)) {
-            Ok(left) => points_left = Some(left),
-            Err(_) => return (StatusCode::PAYMENT_REQUIRED, "not enough points").into_response(),
+            Ok(left) => quota_left = Some(left),
+            Err(_) => return (StatusCode::PAYMENT_REQUIRED, "not enough quota").into_response(),
         }
     }
 
@@ -182,8 +182,8 @@ pub async fn upload(
     }
     tracing::info!(room, member = uploader.id, %ip, file = info.id, size, name = %info.name, "uploaded");
     let mut response = Json(info).into_response();
-    if let Some(left) = points_left {
-        response.headers_mut().insert("x-points", left.into());
+    if let Some(left) = quota_left {
+        response.headers_mut().insert("x-quota", left.into());
     }
     response
 }
@@ -192,12 +192,12 @@ pub async fn upload(
 struct Unlocked {
     /// The file's address, with proof that it was paid for.
     url: String,
-    /// Points left.
-    points: u64,
+    /// Quota left.
+    quota: u64,
 }
 
 /// `POST /api/rooms/{room}/files/{id}/unlock`: pays for downloading a file
-/// from the member's points (more for bigger files), giving a link that
+/// from the member's quota (more for bigger files), giving a link that
 /// works for an hour from this address. Only for members of a room.
 pub async fn unlock(
     State(state): State<Arc<AppState>>,
@@ -219,20 +219,20 @@ pub async fn unlock(
     let (Some(challenges), Some(pool)) = (&state.challenges, &member.pool) else {
         return Json(Unlocked {
             url: info.url,
-            points: 0,
+            quota: 0,
         })
         .into_response();
     };
     match challenges.spend(pool, challenges.costs().download(info.size)) {
-        Ok(points) => {
+        Ok(quota) => {
             let ticket = challenges.ticket(&info.id, ip);
             Json(Unlocked {
                 url: format!("{}?t={ticket}", info.url),
-                points,
+                quota,
             })
             .into_response()
         }
-        Err(_) => (StatusCode::PAYMENT_REQUIRED, "not enough points").into_response(),
+        Err(_) => (StatusCode::PAYMENT_REQUIRED, "not enough quota").into_response(),
     }
 }
 
@@ -328,7 +328,7 @@ pub async fn download(
         let Some(ticket) = &proof.t else {
             return (
                 StatusCode::FORBIDDEN,
-                "open this file from the chat (downloads are paid with points)",
+                "open this file from the chat (downloads are paid with quota)",
             )
                 .into_response();
         };

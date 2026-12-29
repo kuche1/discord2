@@ -88,7 +88,7 @@ struct Member {
     voice: Voice,
     /// Their address, for the chat rate limit.
     ip: IpAddr,
-    /// The points pool they pay from.
+    /// The quota pool they pay from.
     pool: Option<String>,
     /// Files they uploaded that wait to be sent with a message, by id.
     pending: HashMap<String, PendingFile>,
@@ -99,7 +99,7 @@ struct Member {
 pub struct MemberInfo {
     pub id: MemberId,
     pub name: String,
-    /// The points pool they pay from (see `challenge.rs`); a secret.
+    /// The quota pool they pay from (see `challenge.rs`); a secret.
     #[serde(skip)]
     pub pool: Option<String>,
 }
@@ -152,8 +152,8 @@ enum ServerMsg<'a> {
         stun_servers: &'a [String],
         stun_port: Option<u16>,
         turn: Option<&'a turn::Credentials>,
-        /// The points pool, if joining, messages and files cost points.
-        points: Option<PointsInfo<'a>>,
+        /// The quota pool, if joining, messages and files cost quota.
+        quota: Option<QuotaInfo<'a>>,
     },
     Joined {
         member: &'a MemberInfo,
@@ -206,13 +206,13 @@ enum ServerMsg<'a> {
         /// sent with the next try).
         files_kept: bool,
     },
-    /// Pay this many points to join (see `challenge.rs`).
+    /// Pay this much quota to join (see `challenge.rs`).
     Pay {
         cost: u64,
     },
-    /// The points left in my pool, after paying for something.
-    Points {
-        points: u64,
+    /// The quota left in my pool, after paying for something.
+    Quota {
+        quota: u64,
     },
     /// Not let in; the connection closes.
     Refused {
@@ -231,9 +231,9 @@ struct PayMsg {
 }
 
 #[derive(Serialize)]
-struct PointsInfo<'a> {
-    points: u64,
-    max_points: u64,
+struct QuotaInfo<'a> {
+    quota: u64,
+    max_quota: u64,
     costs: &'a Costs,
 }
 
@@ -407,9 +407,9 @@ impl Rooms {
             stun_servers: settings.stun_servers,
             stun_port: settings.stun_port,
             turn: settings.turn,
-            points: self.challenges.as_ref().map(|c| PointsInfo {
-                points: me.pool.as_deref().map_or(0, |p| c.points(p)),
-                max_points: c.max_points(),
+            quota: self.challenges.as_ref().map(|c| QuotaInfo {
+                quota: me.pool.as_deref().map_or(0, |p| c.quota(p)),
+                max_quota: c.max_quota(),
                 costs: c.costs(),
             }),
         };
@@ -530,13 +530,13 @@ impl Rooms {
                         true,
                     );
                 }
-                // Paid from their points (see challenge.rs).
+                // Paid from their quota (see challenge.rs).
                 let mut paid = None;
                 if let (Some(challenges), Some(pool)) = (&self.challenges, &member.pool) {
                     let cost = challenges.costs().message;
                     match challenges.spend(pool, cost) {
                         Ok(left) => paid = Some((challenges, pool.clone(), cost, left)),
-                        Err(_) => return reject(room, "not enough points", None, true),
+                        Err(_) => return reject(room, "not enough quota", None, true),
                     }
                 }
                 let Some(member) = room.members.get_mut(&me.id) else {
@@ -566,7 +566,7 @@ impl Rooms {
                     file.sent();
                 }
                 if let Some((_, _, _, left)) = paid {
-                    member.send(me.id, encode(&ServerMsg::Points { points: left }));
+                    member.send(me.id, encode(&ServerMsg::Quota { quota: left }));
                 }
                 announce_deleted(rooms, &deleted);
                 let Some(room) = rooms.get(room_name) else {
@@ -790,7 +790,7 @@ async fn pay_join(socket: &mut WebSocket, challenges: &Challenges) -> Result<Str
         .ok_or("expected payment for joining")?;
     challenges
         .spend(&pool, cost)
-        .map_err(|_| "not enough points")?;
+        .map_err(|_| "not enough quota")?;
     Ok(pool)
 }
 

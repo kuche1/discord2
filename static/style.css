@@ -80,21 +80,47 @@ button.secondary { background: #4e5058; }
 }
 #members { flex: 1; overflow-y: auto; }
 
-/* The points pool, at the bottom of the side panel (see points.js). */
-#points {
+/* The quota pool, at the bottom of the side panel (see quota.js). */
+#quota {
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px solid #1e1f22;
   font-size: 12px;
   cursor: help;
 }
-#points[hidden] { display: none; }
-.points-head { display: flex; justify-content: space-between; color: var(--muted); }
-.points-head span:first-child { text-transform: uppercase; font-weight: 600; }
-#points-value { color: var(--text); font-variant-numeric: tabular-nums; }
-.points-bar { height: 6px; margin: 6px 0 4px; background: #1e1f22; border-radius: 3px; overflow: hidden; }
-#points-fill { height: 100%; width: 0; background: #5865f2; transition: width 0.3s; }
-#points-note { color: var(--muted); min-height: 1.2em; }
+#quota[hidden] { display: none; }
+.quota-head { display: flex; justify-content: space-between; color: var(--muted); }
+.quota-head span:first-child { text-transform: uppercase; font-weight: 600; }
+#quota-value { color: var(--text); font-variant-numeric: tabular-nums; }
+.quota-bar {
+  position: relative;
+  height: 6px;
+  margin: 6px 0 4px;
+  background: #1e1f22;
+  border-radius: 3px;
+  overflow: hidden;
+}
+#quota-fill { height: 100%; width: 0; background: #5865f2; transition: width 0.3s, background 0.3s; }
+/* The filled part past the mark, in a lighter shade. */
+#quota-full-zone {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 0;
+  background: rgba(255, 255, 255, 0.45);
+  transition: width 0.3s;
+}
+/* Where "full" starts: within one puzzle of the maximum. */
+#quota-full-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--panel);
+}
+#quota.full #quota-fill { background: #23a55a; }
+#quota.full #quota-note { color: #23a55a; }
+#quota-note { color: var(--muted); min-height: 1.2em; }
 aside h2 {
   margin: 0 0 8px;
   font-size: 12px;

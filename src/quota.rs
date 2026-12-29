@@ -1,4 +1,4 @@
-//! HTTP endpoints for earning points (see `challenge.rs`): a puzzle to
+//! HTTP endpoints for earning quota (see `challenge.rs`): a puzzle to
 //! solve, depositing its answer, and a pool's balance.
 
 use std::sync::Arc;
@@ -15,11 +15,11 @@ use crate::{AppState, challenge::is_valid_pool_id, throttle::ClientIp};
 
 #[derive(Serialize)]
 pub struct Balance {
-    pub points: u64,
+    pub quota: u64,
 }
 
-/// `POST /api/points/challenge`: a puzzle to solve for points, or null if
-/// points aren't used.
+/// `POST /api/quota/challenge`: a puzzle to solve for quota, or null if
+/// quota isn't used.
 pub async fn challenge(State(state): State<Arc<AppState>>) -> Response {
     Json(state.challenges.as_ref().map(|c| c.issue())).into_response()
 }
@@ -32,7 +32,7 @@ pub struct Deposit {
     nonce: String,
 }
 
-/// `POST /api/points/deposit`: adds a solved puzzle's points to a pool.
+/// `POST /api/quota/deposit`: adds a solved puzzle's quota to a pool.
 pub async fn deposit(
     State(state): State<Arc<AppState>>,
     Extension(ClientIp(ip)): Extension<ClientIp>,
@@ -48,7 +48,7 @@ pub async fn deposit(
         .deposit(&deposit.pool, &deposit.challenge, nonce, ip)
         .await
     {
-        Ok(points) => Json(Balance { points }).into_response(),
+        Ok(quota) => Json(Balance { quota }).into_response(),
         Err(reason) => (StatusCode::FORBIDDEN, reason).into_response(),
     }
 }
@@ -58,7 +58,7 @@ pub struct PoolId {
     pool: String,
 }
 
-/// `POST /api/points/balance`: a pool's points (not in the address, so
+/// `POST /api/quota/balance`: a pool's quota (not in the address, so
 /// the pool id stays out of logs).
 pub async fn balance(State(state): State<Arc<AppState>>, Json(pool): Json<PoolId>) -> Response {
     let Some(challenges) = &state.challenges else {
@@ -68,7 +68,7 @@ pub async fn balance(State(state): State<Arc<AppState>>, Json(pool): Json<PoolId
         return (StatusCode::BAD_REQUEST, "invalid pool").into_response();
     }
     Json(Balance {
-        points: challenges.points(&pool.pool),
+        quota: challenges.quota(&pool.pool),
     })
     .into_response()
 }

@@ -124,7 +124,7 @@ in the address. Letters, digits, "-" and "_", up to 64 characters."#,
     Setting {
         section: "chat",
         key: "rate_limit_messages",
-        default: "10",
+        default: "20",
         about: "Spam limit: most messages one client (IP address) may send in a row,
 after which it may send one per rate_limit_seconds / rate_limit_messages
 seconds on average; faster messages are refused and given back to the
@@ -193,10 +193,10 @@ storage.cleanup_start_percent.",
         key: "enabled",
         default: "true",
         about: "Make browsers pay for joining a room and for each message, upload
-and download with points, which they earn by solving puzzles (proof of
+and download with quota, which they earn by solving puzzles (proof of
 work) in the background. Automating any of these then takes real
-computing power, while people rarely wait: their points are ready
-before they need them. 1 point = 1 attempt at the puzzle.",
+computing power, while people rarely wait: their quota is ready
+before they need it. Quota is counted in attempts at the puzzle.",
     },
     Setting {
         section: "challenge",
@@ -209,9 +209,9 @@ server per 4096. Between 64 and 262144.",
     },
     Setting {
         section: "challenge",
-        key: "max_points",
+        key: "max_quota",
         default: "20000",
-        about: "Most points a browser can have saved up, so nobody can save up for a
+        about: "Most quota a browser can have saved up, so nobody can save up for a
 flood. Must be at least the cost of joining and of uploading and
 downloading the biggest allowed file. Browsers solve about 250
 (Firefox) to 450 (Chrome) attempts a second per processor core, using
@@ -219,9 +219,9 @@ up to 8 cores.",
     },
     Setting {
         section: "challenge",
-        key: "points_decay_percent_per_hour",
+        key: "quota_decay_percent_per_hour",
         default: "10",
-        about: "Saved up points slowly fade: this share of them is lost every hour
+        about: "Saved up quota slowly fades: this share of it is lost every hour
 (gradually), so they can't be piled up over a long time either.
 Between 0 and 100.",
     },
@@ -229,20 +229,20 @@ Between 0 and 100.",
         section: "challenge",
         key: "join_cost",
         default: "4000",
-        about: "Points to join a room: 2 to 4 seconds on a 4 core laptop when no
-points are saved up, instant when they are.",
+        about: "Quota to join a room: 2 to 4 seconds on a 4 core laptop when no
+quota is saved up, instant when it is.",
     },
     Setting {
         section: "challenge",
         key: "message_cost",
         default: "500",
-        about: "Points per chat message.",
+        about: "Quota per chat message.",
     },
     Setting {
         section: "challenge",
         key: "upload_cost",
         default: "1000",
-        about: "Points per upload, plus upload_cost_per_mb for each MiB of the file.",
+        about: "Quota per upload, plus upload_cost_per_mb for each MiB of the file.",
     },
     Setting {
         section: "challenge",
@@ -254,7 +254,7 @@ points are saved up, instant when they are.",
         section: "challenge",
         key: "download_cost",
         default: "200",
-        about: "Points per download, plus download_cost_per_mb for each MiB of the
+        about: "Quota per download, plus download_cost_per_mb for each MiB of the
 file. A paid download works for an hour from the same address (videos
 are fetched in many parts).",
     },
@@ -408,8 +408,8 @@ pub struct Config {
 pub struct ChallengeConfig {
     pub enabled: bool,
     pub memory_kib: u32,
-    pub max_points: u64,
-    pub points_decay_percent_per_hour: f64,
+    pub max_quota: u64,
+    pub quota_decay_percent_per_hour: f64,
     pub join_cost: u64,
     pub message_cost: u64,
     pub upload_cost: u64,
@@ -731,8 +731,8 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
     if !(64..=262_144).contains(&challenge.memory_kib) {
         return Err("challenge.memory_kib must be between 64 and 262144".into());
     }
-    if !(0.0..=100.0).contains(&challenge.points_decay_percent_per_hour) {
-        return Err("challenge.points_decay_percent_per_hour must be between 0 and 100".into());
+    if !(0.0..=100.0).contains(&challenge.quota_decay_percent_per_hour) {
+        return Err("challenge.quota_decay_percent_per_hour must be between 0 and 100".into());
     }
     let max_file_mb = config.uploads.max_file_size_mb;
     let most_expensive = [
@@ -744,11 +744,11 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
     .into_iter()
     .max()
     .unwrap();
-    if challenge.enabled && challenge.max_points < most_expensive {
+    if challenge.enabled && challenge.max_quota < most_expensive {
         return Err(format!(
-            "challenge.max_points ({}) must be at least the most expensive action ({most_expensive} points, \
+            "challenge.max_quota ({}) must be at least the most expensive action ({most_expensive} quota, \
              e.g. uploading or downloading a file of uploads.max_file_size_mb)",
-            challenge.max_points
+            challenge.max_quota
         ));
     }
     if !crate::is_valid_room_name(&config.rooms.default) {
