@@ -192,10 +192,11 @@ storage.cleanup_start_percent.",
         section: "challenge",
         key: "enabled",
         default: "true",
-        about: "Make browsers solve a puzzle (proof of work) before joining a room
-and before each message, upload and download, so automating any of
-them takes real computing power. A laptop takes a few seconds; the server checks an answer in
-about a millisecond.",
+        about: "Make browsers pay for joining a room and for each message, upload
+and download with points, which they earn by solving puzzles (proof of
+work) in the background. Automating any of these then takes real
+computing power, while people rarely wait: their points are ready
+before they need them. 1 point = 1 attempt at the puzzle.",
     },
     Setting {
         section: "challenge",
@@ -208,49 +209,60 @@ server per 4096. Between 64 and 262144.",
     },
     Setting {
         section: "challenge",
-        key: "join_attempts",
+        key: "max_points",
+        default: "20000",
+        about: "Most points a browser can have saved up, so nobody can save up for a
+flood. Must be at least the cost of joining and of uploading and
+downloading the biggest allowed file. Browsers solve about 250
+(Firefox) to 450 (Chrome) attempts a second per processor core, using
+up to 8 cores.",
+    },
+    Setting {
+        section: "challenge",
+        key: "points_decay_percent_per_hour",
+        default: "10",
+        about: "Saved up points slowly fade: this share of them is lost every hour
+(gradually), so they can't be piled up over a long time either.
+Between 0 and 100.",
+    },
+    Setting {
+        section: "challenge",
+        key: "join_cost",
         default: "4000",
-        about: "How many attempts joining a room takes on average. Browsers use up
-to 8 processor cores: at memory_kib = 4096, 4000 attempts take about
-2 seconds on a 4 core laptop (it varies from try to try).",
+        about: "Points to join a room: 2 to 4 seconds on a 4 core laptop when no
+points are saved up, instant when they are.",
     },
     Setting {
         section: "challenge",
-        key: "upload_attempts",
-        default: "1000",
-        about: "How many attempts each upload takes on average, plus
-upload_attempts_per_mb for each MiB of the file.",
-    },
-    Setting {
-        section: "challenge",
-        key: "upload_attempts_per_mb",
-        default: "100",
-        about: "See upload_attempts. With the defaults, a 100 MiB file takes about
-11000 attempts (about 6 seconds on a 4 core laptop).",
-    },
-    Setting {
-        section: "challenge",
-        key: "message_attempts",
+        key: "message_cost",
         default: "500",
-        about: "How many attempts each chat message takes on average (about 0.3
-seconds on a 4 core laptop). Browsers solve the next one in the
-background right after sending, so people only wait when they send
-several messages quickly.",
+        about: "Points per chat message.",
     },
     Setting {
         section: "challenge",
-        key: "download_attempts",
+        key: "upload_cost",
+        default: "1000",
+        about: "Points per upload, plus upload_cost_per_mb for each MiB of the file.",
+    },
+    Setting {
+        section: "challenge",
+        key: "upload_cost_per_mb",
+        default: "100",
+        about: "See upload_cost.",
+    },
+    Setting {
+        section: "challenge",
+        key: "download_cost",
         default: "200",
-        about: "How many attempts each download takes on average, plus
-download_attempts_per_mb for each MiB of the file. Browsers solve it
-when a file's message comes into view; it then works for that file
-for an hour (also as a link opened in a new tab).",
+        about: "Points per download, plus download_cost_per_mb for each MiB of the
+file. A paid download works for an hour from the same address (videos
+are fetched in many parts).",
     },
     Setting {
         section: "challenge",
-        key: "download_attempts_per_mb",
+        key: "download_cost_per_mb",
         default: "50",
-        about: "See download_attempts.",
+        about: "See download_cost.",
     },
     Setting {
         section: "webrtc",
@@ -396,12 +408,14 @@ pub struct Config {
 pub struct ChallengeConfig {
     pub enabled: bool,
     pub memory_kib: u32,
-    pub join_attempts: u64,
-    pub upload_attempts: u64,
-    pub upload_attempts_per_mb: u64,
-    pub message_attempts: u64,
-    pub download_attempts: u64,
-    pub download_attempts_per_mb: u64,
+    pub max_points: u64,
+    pub points_decay_percent_per_hour: f64,
+    pub join_cost: u64,
+    pub message_cost: u64,
+    pub upload_cost: u64,
+    pub upload_cost_per_mb: u64,
+    pub download_cost: u64,
+    pub download_cost_per_mb: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -717,10 +731,25 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
     if !(64..=262_144).contains(&challenge.memory_kib) {
         return Err("challenge.memory_kib must be between 64 and 262144".into());
     }
-    if challenge.join_attempts == 0 || challenge.upload_attempts == 0 {
-        return Err(
-            "challenge.join_attempts and challenge.upload_attempts must be at least 1".into(),
-        );
+    if !(0.0..=100.0).contains(&challenge.points_decay_percent_per_hour) {
+        return Err("challenge.points_decay_percent_per_hour must be between 0 and 100".into());
+    }
+    let max_file_mb = config.uploads.max_file_size_mb;
+    let most_expensive = [
+        challenge.join_cost,
+        challenge.message_cost,
+        challenge.upload_cost + challenge.upload_cost_per_mb * max_file_mb,
+        challenge.download_cost + challenge.download_cost_per_mb * max_file_mb,
+    ]
+    .into_iter()
+    .max()
+    .unwrap();
+    if challenge.enabled && challenge.max_points < most_expensive {
+        return Err(format!(
+            "challenge.max_points ({}) must be at least the most expensive action ({most_expensive} points, \
+             e.g. uploading or downloading a file of uploads.max_file_size_mb)",
+            challenge.max_points
+        ));
     }
     if !crate::is_valid_room_name(&config.rooms.default) {
         return Err(format!(

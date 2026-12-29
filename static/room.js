@@ -15,7 +15,6 @@ let myToken = null;        // secret for uploads, given by the server on join
 let joined = false;        // welcomed into the room on the current connection
 let notLetIn = null;       // why the server refused the current connection
 let connection = null;     // aborts work for the current connection when it ends
-let challengesOn = false;  // each message and download needs a solved puzzle (pow.js)
 let maxUploadBytes = 0;
 let lastMessageId = 0;     // newest stored message shown, to skip repeats after a reconnect
 let oldestMessageId = null; // oldest stored message shown, for loading older ones
@@ -99,36 +98,36 @@ function send(msg) {
 
 function handle(msg) {
   switch (msg.type) {
-    case "challenge": {
-      // Proves this is a person's browser and not a script opening
-      // connections in bulk (see pow.js).
+    case "pay": {
+      // Joining costs points (see points.js): proof that this is a
+      // person's browser and not a script opening connections in bulk.
       const socket = ws;
+      const signal = connection.signal;
       setStatus("Checking your browser…");
-      solveChallenge(msg, (p) => setStatus(`Checking your browser… ${p}%`), connection.signal)
-        .then((nonce) => {
-          if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
-          socket.send(JSON.stringify({ type: "proof", nonce }));
-          setStatus("Joining…");
-        })
-        .catch((e) => {
-          if (e.name !== "AbortError") setStatus(`Could not check your browser: ${e.message}`);
+      (async () => {
+        pointsOn = true;
+        await refreshPoints(signal);
+        await takePoints(msg.cost, signal, {
+          onProgress: (p) => setStatus(`Checking your browser… ${p}%`),
         });
+        if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+        socket.send(JSON.stringify({ type: "pay", pool: POOL_ID }));
+        setStatus("Joining…");
+      })().catch((e) => {
+        if (e.name !== "AbortError") setStatus(`Could not check your browser: ${e.message}`);
+      });
       break;
     }
+    case "points":
+      setPoints(msg.points);
+      break;
     case "refused":
       notLetIn = msg.reason;
-      break;
-    case "message_challenge":
-      challengeWaiter?.(msg);
-      challengeWaiter = null;
       break;
     case "welcome":
       joined = true;
       setStatus("");
-      challengesOn = msg.challenges;
-      proof = null;
-      challengeWaiter = null;
-      prepareProof();
+      pointsOnWelcome(msg.points, connection.signal);
       retryFileUnlocks();
       myId = msg.you.id;
       myToken = msg.token;
@@ -467,23 +466,27 @@ function retryFileUnlocks() {
 const unlockedFiles = new Map();
 
 /**
- * The address to download a file with: with the answer to its puzzle,
- * which the server accepts from this browser's address for an hour.
+ * The address to download a file with: paid for with points (more for
+ * bigger files), it works from this browser's address for an hour.
  */
 function unlockFile(file) {
-  if (!challengesOn) return Promise.resolve(file.url);
+  if (!pointsOn) return Promise.resolve(file.url);
   const known = unlockedFiles.get(file.id);
   if (known && Date.now() - known.at < 50 * 60 * 1000) return known.url;
+  const signal = connection.signal;
   const url = (async () => {
+    await takePoints(downloadCost(file.size), signal, { urgent: false });
     const response = await fetch(
-      `/api/rooms/${encodeURIComponent(room)}/files/${file.id}/challenge`,
-      { method: "POST", headers: { "X-Member-Token": myToken }, signal: connection.signal },
+      `/api/rooms/${encodeURIComponent(room)}/files/${file.id}/unlock`,
+      { method: "POST", headers: { "X-Member-Token": myToken }, signal },
     );
-    if (!response.ok) throw new Error((await response.text()) || `error ${response.status}`);
-    const challenge = await response.json();
-    if (!challenge) return file.url;
-    const nonce = await solveChallenge(challenge, null, connection.signal);
-    return `${file.url}?c=${encodeURIComponent(challenge.challenge)}&n=${nonce}`;
+    if (!response.ok) {
+      await refreshPoints(signal).catch(() => {});
+      throw new Error((await response.text()) || `error ${response.status}`);
+    }
+    const unlocked = await response.json();
+    setPoints(unlocked.points);
+    return unlocked.url;
   })();
   unlockedFiles.set(file.id, { at: Date.now(), url });
   url.catch(() => unlockedFiles.delete(file.id));
@@ -532,8 +535,8 @@ const unconfirmed = [];
 $("composer").onsubmit = (e) => {
   e.preventDefault();
   if (!input.value.trim() && attachments.length === 0) return;
-  if (attachments.some((a) => !a.id) || !proofReady()) {
-    // Sent by updateAttachments once the uploads and the puzzle are done.
+  if (attachments.some((a) => !a.id) || !messagePointsReady()) {
+    // Sent by updateAttachments once the uploads are done and the points there.
     sendQueued = true;
     updateAttachments();
     return;
@@ -541,58 +544,40 @@ $("composer").onsubmit = (e) => {
   sendMessage();
 };
 
-// Each message needs a solved puzzle. The next one is solved in the
-// background as soon as the previous message is sent, so it is usually
-// ready by the time the next message is.
+// Each message costs points (see points.js), usually already there.
+let gettingMessagePoints = false;
 
-/** The next message's puzzle: { at (when asked for), ready: { challenge, nonce } or null }. */
-let proof = null;
-let challengeWaiter = null; // takes the server's next "message_challenge"
-
-function prepareProof() {
-  if (!challengesOn || proof) return;
-  const p = { at: Date.now(), ready: null };
-  proof = p;
-  (async () => {
-    const c = await new Promise((resolve) => {
-      challengeWaiter = resolve;
-      send({ type: "new_challenge" });
-    });
-    const nonce = await solveChallenge(c, null, connection.signal, true);
-    if (proof !== p) return;
-    p.ready = { challenge: c.challenge, nonce };
-    updateAttachments();
-  })().catch(() => {
-    if (proof === p) proof = null;
-  });
-}
-
-function proofReady() {
-  if (!challengesOn) return true;
-  // The server's challenges expire after 10 minutes.
-  if (proof && Date.now() - proof.at > 9 * 60 * 1000) proof = null;
-  prepareProof();
-  return proof?.ready != null;
-}
-
-input.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && sendQueued) {
-    sendQueued = false;
-    updateAttachments();
+/** Whether there are points for a message; if not, gets them, then sends. */
+function messagePointsReady() {
+  if (!pointsOn || points >= costs.message) return true;
+  if (!gettingMessagePoints) {
+    gettingMessagePoints = true;
+    waitForPoints(costs.message, connection.signal)
+      .then(() => {
+        gettingMessagePoints = false;
+        updateAttachments();
+      })
+      .catch((e) => {
+        gettingMessagePoints = false;
+        if (sendQueued && e.name !== "AbortError") {
+          sendQueued = false;
+          addSystemLine(`Not sent: ${e.message}.`);
+          updateAttachments();
+        }
+      });
   }
-});
+  return false;
+}
 
 function sendMessage() {
   sendQueued = false;
   const text = input.value.trim();
   const files = attachments.map((a) => a.id);
-  const solved = challengesOn ? proof.ready : {};
-  if ((text || files.length > 0) && send({ type: "chat", text, files, ...solved })) {
+  if ((text || files.length > 0) && send({ type: "chat", text, files })) {
+    if (pointsOn) points -= costs.message; // the server confirms with "points" 
     unconfirmed.push({ text, files: attachments.map(({ id, name, size }) => ({ id, name, size })) });
     input.value = "";
     for (const a of [...attachments]) removeAttachment(a, false);
-    proof = null;
-    prepareProof(); // for the next message
   }
   updateAttachments();
 }
@@ -604,6 +589,7 @@ function giveBack(sent, { reason, retry_after_ms, files_kept }) {
   } else {
     addSystemLine(`Not sent: ${reason}.`);
   }
+  if (reason === "not enough points") refreshPoints().catch(() => {}); // e.g. spent in another tab
   if (!sent) return;
   if (sent.text) input.value = input.value ? `${sent.text} ${input.value}` : sent.text;
   if (files_kept) {
@@ -627,7 +613,7 @@ function giveBack(sent, { reason, retry_after_ms, files_kept }) {
 
 /** Shows or hides the chips, and sends a waiting message once it can. */
 function updateAttachments() {
-  if (sendQueued && attachments.every((a) => a.id) && proofReady()) return sendMessage();
+  if (sendQueued && attachments.every((a) => a.id) && messagePointsReady()) return sendMessage();
   attachmentsEl.hidden = attachments.length === 0 && !sendQueued;
   attachmentsEl.classList.toggle("queued", sendQueued);
   input.readOnly = sendQueued; // what is sent is what was there on Enter
@@ -711,24 +697,15 @@ function attachFiles(files) {
 }
 
 async function uploadAttachment(a, file) {
-  // First the puzzle for this upload (it takes longer for bigger files).
+  // Paid with points, more for bigger files. The server charges by the
+  // request's size, a little more than the file's.
   const headers = { "X-Member-Token": myToken };
   a.abort = new AbortController();
   a.status.textContent = "checking…";
   try {
-    const response = await fetch(`/api/rooms/${encodeURIComponent(room)}/challenge`, {
-      method: "POST",
-      headers: { ...headers, "Content-Type": "application/json" },
-      body: JSON.stringify({ size: file.size }),
-      signal: a.abort.signal,
+    await takePoints(uploadCost(file.size + 64 * 1024), a.abort.signal, {
+      onProgress: (p) => { a.status.textContent = `checking ${p}%`; },
     });
-    if (!response.ok) throw new Error((await response.text()) || `error ${response.status}`);
-    const challenge = await response.json(); // null when the server asks for none
-    if (challenge) {
-      const onProgress = (p) => { a.status.textContent = `checking ${p}%`; };
-      headers["X-Nonce"] = await solveChallenge(challenge, onProgress, a.abort.signal);
-      headers["X-Challenge"] = challenge.challenge;
-    }
   } catch (e) {
     if (!a.removed) attachmentFailed(a, e.message);
     return;
@@ -748,7 +725,12 @@ async function uploadAttachment(a, file) {
   };
   xhr.onload = () => {
     if (a.removed) return;
-    if (xhr.status !== 200) return attachmentFailed(a, xhr.responseText || `error ${xhr.status}`);
+    if (xhr.status !== 200) {
+      refreshPoints().catch(() => {});
+      return attachmentFailed(a, xhr.responseText || `error ${xhr.status}`);
+    }
+    const left = xhr.getResponseHeader("X-Points");
+    if (left !== null) setPoints(Number(left));
     a.xhr = null;
     a.id = JSON.parse(xhr.responseText).id;
     a.size = file.size;

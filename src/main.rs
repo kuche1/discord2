@@ -2,6 +2,7 @@ mod challenge;
 mod config;
 mod db;
 mod files;
+mod points;
 mod room;
 mod spam;
 mod storage;
@@ -185,12 +186,16 @@ async fn main() -> ExitCode {
     let challenges = config.challenge.enabled.then(|| {
         Arc::new(challenge::Challenges::new(challenge::Settings {
             memory_kib: config.challenge.memory_kib,
-            join_attempts: config.challenge.join_attempts,
-            upload_attempts: config.challenge.upload_attempts,
-            upload_attempts_per_mb: config.challenge.upload_attempts_per_mb,
-            message_attempts: config.challenge.message_attempts,
-            download_attempts: config.challenge.download_attempts,
-            download_attempts_per_mb: config.challenge.download_attempts_per_mb,
+            max_points: config.challenge.max_points,
+            decay_percent_per_hour: config.challenge.points_decay_percent_per_hour,
+            costs: challenge::Costs {
+                join: config.challenge.join_cost,
+                message: config.challenge.message_cost,
+                upload: config.challenge.upload_cost,
+                upload_per_mb: config.challenge.upload_cost_per_mb,
+                download: config.challenge.download_cost,
+                download_per_mb: config.challenge.download_cost_per_mb,
+            },
         }))
     });
 
@@ -237,13 +242,12 @@ async fn main() -> ExitCode {
             "/api/rooms/{room}/files",
             post(files::upload).layer(DefaultBodyLimit::max(upload_body_limit)),
         )
-        // The puzzle to solve before an upload.
-        .route("/api/rooms/{room}/challenge", post(files::upload_challenge))
-        // The puzzle to solve before a download.
-        .route(
-            "/api/rooms/{room}/files/{id}/challenge",
-            post(files::download_challenge),
-        )
+        // Paying for a download: gives a link that works for an hour.
+        .route("/api/rooms/{room}/files/{id}/unlock", post(files::unlock))
+        // Earning points by solving puzzles (see challenge.rs).
+        .route("/api/points/challenge", post(points::challenge))
+        .route("/api/points/deposit", post(points::deposit))
+        .route("/api/points/balance", post(points::balance))
         .route("/files/{id}/{name}", get(files::download))
         // CSS, JS and other assets.
         // Browsers check for a newer version on every load (a quick "not

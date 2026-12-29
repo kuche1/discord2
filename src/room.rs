@@ -34,7 +34,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     AppState,
-    challenge::{Challenge, Challenges, JOIN_ANSWER_TIMEOUT, Purpose},
+    challenge::{Challenges, Costs, JOIN_PAY_TIMEOUT, is_valid_pool_id},
     db::{Deleted, Page, StoredMessage},
     files::{FileInfo, PendingFile},
     is_valid_room_name,
@@ -88,6 +88,8 @@ struct Member {
     voice: Voice,
     /// Their address, for the chat rate limit.
     ip: IpAddr,
+    /// The points pool they pay from.
+    pool: Option<String>,
     /// Files they uploaded that wait to be sent with a message, by id.
     pending: HashMap<String, PendingFile>,
     tx: mpsc::Sender<Utf8Bytes>,
@@ -97,6 +99,9 @@ struct Member {
 pub struct MemberInfo {
     pub id: MemberId,
     pub name: String,
+    /// The points pool they pay from (see `challenge.rs`); a secret.
+    #[serde(skip)]
+    pub pool: Option<String>,
 }
 
 /// Whether a member is in the room's voice chat, and muted there.
@@ -147,8 +152,8 @@ enum ServerMsg<'a> {
         stun_servers: &'a [String],
         stun_port: Option<u16>,
         turn: Option<&'a turn::Credentials>,
-        /// Whether each message and download needs a solved challenge.
-        challenges: bool,
+        /// The points pool, if joining, messages and files cost points.
+        points: Option<PointsInfo<'a>>,
     },
     Joined {
         member: &'a MemberInfo,
@@ -201,15 +206,13 @@ enum ServerMsg<'a> {
         /// sent with the next try).
         files_kept: bool,
     },
-    /// Solve this before joining (see `challenge.rs`).
-    Challenge {
-        #[serde(flatten)]
-        challenge: &'a Challenge,
+    /// Pay this many points to join (see `challenge.rs`).
+    Pay {
+        cost: u64,
     },
-    /// Solve this before sending a message (asked for with NewChallenge).
-    MessageChallenge {
-        #[serde(flatten)]
-        challenge: &'a Challenge,
+    /// The points left in my pool, after paying for something.
+    Points {
+        points: u64,
     },
     /// Not let in; the connection closes.
     Refused {
@@ -220,12 +223,18 @@ enum ServerMsg<'a> {
     },
 }
 
-/// The answer to the join challenge: the nonce, as a string because
-/// JavaScript numbers can't hold every u64.
+/// Paying for joining: the pool to pay from.
 #[derive(Deserialize)]
-#[serde(tag = "type", rename = "proof")]
-struct Proof {
-    nonce: String,
+#[serde(tag = "type", rename = "pay")]
+struct PayMsg {
+    pool: String,
+}
+
+#[derive(Serialize)]
+struct PointsInfo<'a> {
+    points: u64,
+    max_points: u64,
+    costs: &'a Costs,
 }
 
 /// Messages browsers send to the server.
@@ -237,11 +246,7 @@ enum ClientMsg {
         text: String,
         #[serde(default)]
         files: Vec<String>,
-        // Also `challenge` and `nonce`: the solved message challenge,
-        // checked before (see `check_message_proof`).
     },
-    /// Give me a challenge for my next message.
-    NewChallenge,
     /// Send me the messages older than message id `before`.
     History { before: i64 },
     /// Delete a file I uploaded but no longer want to send.
@@ -344,10 +349,12 @@ impl Rooms {
         tx: mpsc::Sender<Utf8Bytes>,
         settings: &ClientSettings,
         ip: IpAddr,
+        pool: Option<String>,
     ) -> MemberInfo {
         let me = MemberInfo {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             name,
+            pool,
         };
         let mut rooms = self.rooms.lock().unwrap();
         let room = rooms.entry(room_name.to_owned()).or_default();
@@ -361,6 +368,7 @@ impl Rooms {
             sharing: false,
             voice: Voice::default(),
             ip,
+            pool: me.pool.clone(),
             pending: HashMap::new(),
             tx,
         };
@@ -399,7 +407,11 @@ impl Rooms {
             stun_servers: settings.stun_servers,
             stun_port: settings.stun_port,
             turn: settings.turn,
-            challenges: self.challenges.is_some(),
+            points: self.challenges.as_ref().map(|c| PointsInfo {
+                points: me.pool.as_deref().map_or(0, |p| c.points(p)),
+                max_points: c.max_points(),
+                costs: c.costs(),
+            }),
         };
         room.members[&me.id].send(me.id, encode(&welcome));
 
@@ -436,20 +448,8 @@ impl Rooms {
             .map(|(&id, m)| MemberInfo {
                 id,
                 name: m.name.clone(),
+                pool: m.pool.clone(),
             })
-    }
-
-    /// Tells a member their chat message was refused (see `ServerMsg::Rejected`).
-    pub fn reject_chat(&self, room_name: &str, id: MemberId, reason: &str) {
-        let rooms = self.rooms.lock().unwrap();
-        if let Some(m) = rooms.get(room_name).and_then(|r| r.members.get(&id)) {
-            let msg = ServerMsg::Rejected {
-                reason,
-                retry_after_ms: None,
-                files_kept: true,
-            };
-            m.send(id, encode(&msg));
-        }
     }
 
     /// Keeps an uploaded file until its uploader (the member holding
@@ -500,15 +500,6 @@ impl Rooms {
         };
 
         match msg {
-            ClientMsg::NewChallenge => {
-                if let (Some(challenges), Some(m)) = (&self.challenges, room.members.get(&me.id)) {
-                    let challenge = challenges.issue(Purpose::Message, 0);
-                    let msg = ServerMsg::MessageChallenge {
-                        challenge: &challenge,
-                    };
-                    m.send(me.id, encode(&msg));
-                }
-            }
             ClientMsg::Chat { text, files } => {
                 let text = text.trim();
                 if text.is_empty() && files.is_empty() {
@@ -539,6 +530,15 @@ impl Rooms {
                         true,
                     );
                 }
+                // Paid from their points (see challenge.rs).
+                let mut paid = None;
+                if let (Some(challenges), Some(pool)) = (&self.challenges, &member.pool) {
+                    let cost = challenges.costs().message;
+                    match challenges.spend(pool, cost) {
+                        Ok(left) => paid = Some((challenges, pool.clone(), cost, left)),
+                        Err(_) => return reject(room, "not enough points", None, true),
+                    }
+                }
                 let Some(member) = room.members.get_mut(&me.id) else {
                     return;
                 };
@@ -556,11 +556,17 @@ impl Rooms {
                             for file in attached {
                                 member.pending.insert(file.info.id.clone(), file);
                             }
+                            if let Some((challenges, pool, cost, _)) = paid {
+                                challenges.refund(&pool, cost);
+                            }
                             return reject(room, "the server could not save it", None, true);
                         }
                     };
                 for file in attached {
                     file.sent();
+                }
+                if let Some((_, _, _, left)) = paid {
+                    member.send(me.id, encode(&ServerMsg::Points { points: left }));
                 }
                 announce_deleted(rooms, &deleted);
                 let Some(room) = rooms.get(room_name) else {
@@ -713,12 +719,16 @@ async fn handle_socket(
     ip: IpAddr,
     turn: Option<turn::Credentials>,
 ) {
+    let mut pool = None;
     if let Some(challenges) = &state.challenges {
-        if let Err(reason) = prove_join(&mut socket, challenges, ip).await {
-            tracing::debug!(room, %ip, reason, "not let in");
-            let refused = encode(&ServerMsg::Refused { reason });
-            let _ = socket.send(Message::Text(refused)).await;
-            return;
+        match pay_join(&mut socket, challenges).await {
+            Ok(paid_from) => pool = Some(paid_from),
+            Err(reason) => {
+                tracing::debug!(room, %ip, reason, "not let in");
+                let refused = encode(&ServerMsg::Refused { reason });
+                let _ = socket.send(Message::Text(refused)).await;
+                return;
+            }
         }
     }
 
@@ -729,7 +739,7 @@ async fn handle_socket(
         stun_port: state.stun_port,
         turn: turn.as_ref(),
     };
-    let me = state.rooms.join(&room, name, tx, &settings, ip);
+    let me = state.rooms.join(&room, name, tx, &settings, ip, pool);
 
     loop {
         tokio::select! {
@@ -742,13 +752,7 @@ async fn handle_socket(
                 None => break,
             },
             incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Text(text))) => {
-                    if let Err(reason) = check_message_proof(&state, &text, ip).await {
-                        state.rooms.reject_chat(&room, me.id, reason);
-                        continue;
-                    }
-                    state.rooms.handle_client_text(&room, &me, &text);
-                }
+                Some(Ok(Message::Text(text))) => state.rooms.handle_client_text(&room, &me, &text),
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {} // ping/pong handled by axum; binary ignored
             },
@@ -758,51 +762,16 @@ async fn handle_socket(
     state.rooms.leave(&room, me.id);
 }
 
-/// For a chat message: checks its solved challenge, if they are required.
-/// It is checked here, before the rooms are locked, as checking takes a
-/// moment.
-async fn check_message_proof(state: &AppState, raw: &str, ip: IpAddr) -> Result<(), &'static str> {
-    let Some(challenges) = &state.challenges else {
-        return Ok(());
-    };
-    #[derive(Deserialize)]
-    struct Peek {
-        #[serde(rename = "type")]
-        kind: String,
-        challenge: Option<String>,
-        nonce: Option<String>,
-    }
-    let Ok(peek) = serde_json::from_str::<Peek>(raw) else {
-        return Ok(()); // malformed: refused later
-    };
-    if peek.kind != "chat" {
-        return Ok(());
-    }
-    let (Some(challenge), Some(nonce)) = (peek.challenge, peek.nonce.and_then(|n| n.parse().ok()))
-    else {
-        return Err("the message has no solved challenge");
-    };
-    match challenges.check(&challenge, nonce, ip).await? {
-        Purpose::Message => Ok(()),
-        _ => Err("wrong challenge"),
-    }
-}
-
-/// Sends the join challenge and checks the browser's answer.
-async fn prove_join(
-    socket: &mut WebSocket,
-    challenges: &Arc<Challenges>,
-    ip: IpAddr,
-) -> Result<(), &'static str> {
-    let challenge = challenges.issue(Purpose::Join, 0);
-    let msg = encode(&ServerMsg::Challenge {
-        challenge: &challenge,
-    });
+/// Asks the browser to pay for joining (see `challenge.rs`); returns the
+/// pool it paid from, which pays for the member's messages and files too.
+async fn pay_join(socket: &mut WebSocket, challenges: &Challenges) -> Result<String, &'static str> {
+    let cost = challenges.costs().join;
+    let msg = encode(&ServerMsg::Pay { cost });
     socket
         .send(Message::Text(msg))
         .await
         .map_err(|_| "disconnected")?;
-    let answer = tokio::time::timeout(JOIN_ANSWER_TIMEOUT, async {
+    let answer = tokio::time::timeout(JOIN_PAY_TIMEOUT, async {
         loop {
             match socket.recv().await {
                 Some(Ok(Message::Text(text))) => return Some(text),
@@ -812,16 +781,17 @@ async fn prove_join(
         }
     })
     .await
-    .map_err(|_| "took too long to answer the challenge")?
+    .map_err(|_| "took too long to pay for joining")?
     .ok_or("disconnected")?;
-    let nonce = serde_json::from_str::<Proof>(&answer)
+    let pool = serde_json::from_str::<PayMsg>(&answer)
         .ok()
-        .and_then(|p| p.nonce.parse().ok())
-        .ok_or("expected the answer to the challenge")?;
-    match challenges.check(&challenge.challenge, nonce, ip).await? {
-        Purpose::Join => Ok(()),
-        _ => Err("wrong challenge"),
-    }
+        .map(|p| p.pool)
+        .filter(|p| is_valid_pool_id(p))
+        .ok_or("expected payment for joining")?;
+    challenges
+        .spend(&pool, cost)
+        .map_err(|_| "not enough points")?;
+    Ok(pool)
 }
 
 #[cfg(test)]

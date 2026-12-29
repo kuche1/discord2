@@ -1,19 +1,23 @@
-//! Proof of work: browsers solve a puzzle before joining a room, before
-//! each message, each upload and each download, so automating any of them
-//! takes real computing power.
+//! Proof of work, paid in advance: browsers solve puzzles in the background
+//! and deposit them as points in their pool; joining a room, each message,
+//! upload and download then spends points at once. Automating any of them
+//! takes real computing power, while people rarely wait.
 //!
 //! The puzzle (see the `pow` crate): find a nonce whose Argon2id hash,
 //! salted with a challenge from us, is below a target set by the average
 //! number of attempts it should take. Each attempt needs `memory_kib` of
 //! memory, which takes away most of a graphics card's advantage. We check a
-//! single attempt (about 1 ms at 4 MiB).
+//! single attempt (about 1 ms at 4 MiB). A solved puzzle is worth its
+//! number of attempts in points.
 //!
-//! Challenges are signed rather than stored: one carries its purpose, its
-//! difficulty and its expiry time, and the signature proves we made it.
-//! Answered ones are remembered until they expire, so each counts once;
-//! except that a solved download challenge works for its file for an hour,
-//! from the same IP address only (a video player asks for its file many
-//! times, in parts).
+//! A pool belongs to whoever knows its id, which browsers make up and keep
+//! (so it survives reloads and is shared by a browser's tabs). So that
+//! points can't be saved up for a flood, a pool holds at most `max_points`
+//! and slowly loses its points over time. Pools are kept in memory only.
+//!
+//! Challenges are signed rather than stored: one carries its difficulty
+//! and its expiry time, and the signature proves we made it. Answered ones
+//! are remembered until they expire, so each counts once.
 
 use std::{
     collections::HashMap,
@@ -32,26 +36,49 @@ use crate::{
     turn::{hex, random_bytes, unix_secs},
 };
 
-/// How long a challenge may take to be solved and used.
+/// Attempts (and so points) per puzzle: about half a second to a second on
+/// a 4 core laptop. Bigger means fewer checks for us, but coarser progress.
+pub const PUZZLE_ATTEMPTS: u64 = 1000;
+/// How long a challenge may take to be solved and deposited.
 const LIFETIME_SECS: u64 = 600;
 /// Most answers checked at the same time (each takes a processor core and
 /// `memory_kib` of memory for about a millisecond).
 const CONCURRENT_CHECKS: usize = 2;
 /// Most answers one client (IP address) may send per minute, right or
-/// wrong: every message, upload and download takes one, and a room full of
-/// images takes many at once.
+/// wrong. A fast 8 core computer solves about 100-200 a minute.
 const ANSWERS_PER_MINUTE: u32 = 300;
-/// How long a solved download challenge unlocks its file.
+/// How long an unlocked download link works.
 const TICKET_SECS: u64 = 3600;
+/// Pools are swept of empty ones when there are this many.
+const SWEEP_AT: usize = 4096;
+const MIB: u64 = 1024 * 1024;
 
 pub struct Settings {
     pub memory_kib: u32,
-    pub join_attempts: u64,
-    pub upload_attempts: u64,
-    pub upload_attempts_per_mb: u64,
-    pub message_attempts: u64,
-    pub download_attempts: u64,
-    pub download_attempts_per_mb: u64,
+    pub costs: Costs,
+    pub max_points: u64,
+    pub decay_percent_per_hour: f64,
+}
+
+/// What each action costs, in points.
+#[derive(Clone, Debug, Serialize)]
+pub struct Costs {
+    pub join: u64,
+    pub message: u64,
+    pub upload: u64,
+    pub upload_per_mb: u64,
+    pub download: u64,
+    pub download_per_mb: u64,
+}
+
+impl Costs {
+    pub fn upload(&self, bytes: u64) -> u64 {
+        self.upload + self.upload_per_mb * bytes.div_ceil(MIB)
+    }
+
+    pub fn download(&self, bytes: u64) -> u64 {
+        self.download + self.download_per_mb * bytes.div_ceil(MIB)
+    }
 }
 
 pub struct Challenges {
@@ -59,23 +86,14 @@ pub struct Challenges {
     secret: [u8; 32],
     /// Answered challenges (by their random part) and when they expire.
     used: Mutex<HashMap<String, u64>>,
-    /// Solved download challenges (the whole challenge and nonce): their
-    /// file, until when they unlock it, and for which client.
-    tickets: Mutex<HashMap<(String, u64), Ticket>>,
+    pools: Mutex<HashMap<String, Pool>>,
     checking: Semaphore,
     answers: RateLimiter,
 }
 
-/// What a challenge allows once solved.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Purpose {
-    Join,
-    /// Sending one chat message.
-    Message,
-    /// Uploading one file of up to this many bytes.
-    Upload(u64),
-    /// Downloading the file with this id (see `files::is_valid_file_id`).
-    Download(u128),
+struct Pool {
+    points: f64,
+    updated: Instant,
 }
 
 /// A challenge as sent to browsers.
@@ -87,60 +105,61 @@ pub struct Challenge {
     pub memory_kib: u32,
 }
 
+/// Not enough points for something.
+#[derive(Debug, PartialEq)]
+pub struct Short {
+    pub points: u64,
+    pub cost: u64,
+}
+
 impl Challenges {
     pub fn new(settings: Settings) -> Challenges {
         Challenges {
             settings,
             secret: random_bytes(),
             used: Mutex::default(),
-            tickets: Mutex::default(),
+            pools: Mutex::default(),
             checking: Semaphore::new(CONCURRENT_CHECKS),
             answers: RateLimiter::new(ANSWERS_PER_MINUTE, 60),
         }
     }
 
-    /// A challenge for `purpose`; `bytes` is the size of the file to
-    /// upload or download (bigger files take more attempts).
-    pub fn issue(&self, purpose: Purpose, bytes: u64) -> Challenge {
-        let s = &self.settings;
-        let mb = bytes.div_ceil(1024 * 1024);
-        let (kind, arg, attempts) = match purpose {
-            Purpose::Join => ("join", "0".into(), s.join_attempts),
-            Purpose::Message => ("message", "0".into(), s.message_attempts),
-            Purpose::Upload(max) => (
-                "upload",
-                max.to_string(),
-                s.upload_attempts + s.upload_attempts_per_mb * mb,
-            ),
-            Purpose::Download(file) => (
-                "download",
-                format!("{file:032x}"),
-                s.download_attempts + s.download_attempts_per_mb * mb,
-            ),
-        };
+    pub fn costs(&self) -> &Costs {
+        &self.settings.costs
+    }
+
+    pub fn max_points(&self) -> u64 {
+        self.settings.max_points
+    }
+
+    /// A puzzle to solve for points.
+    pub fn issue(&self) -> Challenge {
+        let memory_kib = self.settings.memory_kib;
         let expires = unix_secs() + LIFETIME_SECS;
         let random = hex(&random_bytes::<16>());
-        let body = format!(
-            "{kind}.{arg}.{attempts}.{}.{expires}.{random}",
-            s.memory_kib
-        );
+        let body = format!("{PUZZLE_ATTEMPTS}.{memory_kib}.{expires}.{random}");
         Challenge {
-            challenge: format!("{body}.{}", hex(&self.sign(&body))),
-            attempts,
-            memory_kib: s.memory_kib,
+            challenge: format!("{body}.{}", hex(&self.sign(body.as_bytes()))),
+            attempts: PUZZLE_ATTEMPTS,
+            memory_kib,
         }
     }
 
-    /// Checks an answer from `ip`; once accepted, the challenge can't be
-    /// used again. Says what it allows, or why it is refused.
-    pub async fn check(
+    /// Checks a solved puzzle from `ip` and adds its points to `pool`
+    /// (up to the maximum). Returns the pool's points, or why the answer is
+    /// refused.
+    pub async fn deposit(
         self: &Arc<Self>,
+        pool: &str,
         challenge: &str,
         nonce: u64,
         ip: IpAddr,
-    ) -> Result<Purpose, &'static str> {
+    ) -> Result<u64, &'static str> {
+        if !is_valid_pool_id(pool) {
+            return Err("invalid pool");
+        }
         if self.answers.check(ip, Instant::now()).is_err() {
-            return Err("too many attempts, try again in a minute");
+            return Err("too many answers, try again in a minute");
         }
         let parsed = self.parse(challenge).ok_or("invalid challenge")?;
         if parsed.expires < unix_secs() {
@@ -165,51 +184,104 @@ impl Challenges {
             return Err("wrong answer");
         }
 
-        let now = unix_secs();
-        let mut used = self.used.lock().unwrap();
-        if used.len() >= 1024 {
-            used.retain(|_, &mut expires| expires >= now);
-        }
-        if used
-            .insert(parsed.random.to_owned(), parsed.expires)
-            .is_some()
         {
-            return Err("the challenge was already used");
+            let now = unix_secs();
+            let mut used = self.used.lock().unwrap();
+            if used.len() >= 1024 {
+                used.retain(|_, &mut expires| expires >= now);
+            }
+            if used
+                .insert(parsed.random.to_owned(), parsed.expires)
+                .is_some()
+            {
+                return Err("the challenge was already used");
+            }
         }
-        Ok(parsed.purpose)
+
+        let mut pools = self.pools.lock().unwrap();
+        let now = Instant::now();
+        if pools.len() >= SWEEP_AT {
+            pools.retain(|_, p| self.points_at(p, now) >= 1.0);
+        }
+        let entry = pools.entry(pool.to_owned()).or_insert(Pool {
+            points: 0.0,
+            updated: now,
+        });
+        let points = self.points_at(entry, now) + parsed.attempts as f64;
+        entry.points = points.min(self.settings.max_points as f64);
+        entry.updated = now;
+        Ok(entry.points as u64)
     }
 
-    /// Checks a download of `file`: a newly solved challenge for it, or
-    /// one solved within the last hour from the same IP address.
-    pub async fn check_download(
-        self: &Arc<Self>,
-        challenge: &str,
-        nonce: u64,
-        file: u128,
-        ip: IpAddr,
-    ) -> Result<(), &'static str> {
-        let key = (challenge.to_owned(), nonce);
-        let now = unix_secs();
-        if let Some(ticket) = self.tickets.lock().unwrap().get(&key) {
-            return if ticket.file != file {
-                Err("wrong challenge")
-            } else if ticket.until < now {
-                Err("the link expired: open the file from the chat again")
-            } else if ticket.ip != ip {
-                Err("this link only works for whoever opened it: open the file from the chat")
-            } else {
-                Ok(())
-            };
+    /// The points in `pool` now.
+    pub fn points(&self, pool: &str) -> u64 {
+        let pools = self.pools.lock().unwrap();
+        pools
+            .get(pool)
+            .map_or(0, |p| self.points_at(p, Instant::now()) as u64)
+    }
+
+    /// Takes `cost` points from `pool`; returns what is left.
+    pub fn spend(&self, pool: &str, cost: u64) -> Result<u64, Short> {
+        let mut pools = self.pools.lock().unwrap();
+        let now = Instant::now();
+        let Some(entry) = pools.get_mut(pool) else {
+            return Err(Short { points: 0, cost });
+        };
+        let points = self.points_at(entry, now);
+        if points < cost as f64 {
+            return Err(Short {
+                points: points as u64,
+                cost,
+            });
         }
-        if self.check(challenge, nonce, ip).await? != Purpose::Download(file) {
-            return Err("wrong challenge");
+        entry.points = points - cost as f64;
+        entry.updated = now;
+        Ok(entry.points as u64)
+    }
+
+    /// Gives points back, e.g. for an upload refused before it started.
+    pub fn refund(&self, pool: &str, points: u64) {
+        let mut pools = self.pools.lock().unwrap();
+        let now = Instant::now();
+        if let Some(entry) = pools.get_mut(pool) {
+            let total = self.points_at(entry, now) + points as f64;
+            entry.points = total.min(self.settings.max_points as f64);
+            entry.updated = now;
         }
-        let mut tickets = self.tickets.lock().unwrap();
-        if tickets.len() >= 1024 {
-            tickets.retain(|_, t| t.until >= now);
+    }
+
+    /// A pool's points at `now`, after fading since it last changed.
+    fn points_at(&self, pool: &Pool, now: Instant) -> f64 {
+        let hours = now.saturating_duration_since(pool.updated).as_secs_f64() / 3600.0;
+        let keep = 1.0 - self.settings.decay_percent_per_hour / 100.0;
+        pool.points * keep.max(0.0).powf(hours)
+    }
+
+    /// A download link's proof that `ip` paid for `file`: works for an
+    /// hour, from that address only.
+    pub fn ticket(&self, file: &str, ip: IpAddr) -> String {
+        let until = unix_secs() + TICKET_SECS;
+        format!(
+            "{until}.{}",
+            hex(&self.sign(&ticket_message(file, until, ip)))
+        )
+    }
+
+    pub fn check_ticket(&self, ticket: &str, file: &str, ip: IpAddr) -> Result<(), &'static str> {
+        let (until, signature) = ticket.split_once('.').ok_or("invalid link")?;
+        let until: u64 = until.parse().map_err(|_| "invalid link")?;
+        let signature = unhex(signature)
+            .filter(|s| s.len() == 16)
+            .ok_or("invalid link")?;
+        let mut mac = self.mac();
+        mac.update(&ticket_message(file, until, ip));
+        if mac.verify_truncated_left(&signature).is_err() {
+            return Err("this link only works for whoever opened it: open the file from the chat");
         }
-        let until = now + TICKET_SECS;
-        tickets.insert(key, Ticket { file, until, ip });
+        if until < unix_secs() {
+            return Err("the link expired: open the file from the chat again");
+        }
         Ok(())
     }
 
@@ -217,20 +289,14 @@ impl Challenges {
         let (body, signature) = challenge.rsplit_once('.')?;
         // The whole signature: a shortened one would be easy to guess.
         let signature = unhex(signature).filter(|s| s.len() == 16)?;
-        self.mac(body).verify_truncated_left(&signature).ok()?;
+        let mut mac = self.mac();
+        mac.update(body.as_bytes());
+        mac.verify_truncated_left(&signature).ok()?;
         let parts: Vec<&str> = body.split('.').collect();
-        let [kind, arg, attempts, memory_kib, expires, random] = parts[..] else {
+        let [attempts, memory_kib, expires, random] = parts[..] else {
             return None;
         };
-        let purpose = match kind {
-            "join" => Purpose::Join,
-            "message" => Purpose::Message,
-            "upload" => Purpose::Upload(arg.parse().ok()?),
-            "download" => Purpose::Download(u128::from_str_radix(arg, 16).ok()?),
-            _ => return None,
-        };
         Some(Parsed {
-            purpose,
             attempts: attempts.parse().ok()?,
             memory_kib: memory_kib.parse().ok()?,
             expires: expires.parse().ok()?,
@@ -238,27 +304,27 @@ impl Challenges {
         })
     }
 
-    fn mac(&self, body: &str) -> Hmac<Sha1> {
-        let mut mac = Hmac::<Sha1>::new_from_slice(&self.secret).expect("HMAC takes any key");
-        mac.update(body.as_bytes());
-        mac
+    fn mac(&self) -> Hmac<Sha1> {
+        Hmac::<Sha1>::new_from_slice(&self.secret).expect("HMAC takes any key")
     }
 
-    fn sign(&self, body: &str) -> [u8; 16] {
-        self.mac(body).finalize().into_bytes()[..16]
-            .try_into()
-            .unwrap()
+    fn sign(&self, message: &[u8]) -> [u8; 16] {
+        let mut mac = self.mac();
+        mac.update(message);
+        mac.finalize().into_bytes()[..16].try_into().unwrap()
     }
 }
 
-struct Ticket {
-    file: u128,
-    until: u64,
-    ip: IpAddr,
+fn ticket_message(file: &str, until: u64, ip: IpAddr) -> Vec<u8> {
+    format!("ticket.{file}.{until}.{ip}").into_bytes()
+}
+
+/// Pool ids are made up by browsers: 32 hex digits.
+pub fn is_valid_pool_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 struct Parsed<'a> {
-    purpose: Purpose,
     attempts: u64,
     memory_kib: u32,
     expires: u64,
@@ -275,22 +341,30 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// How long a browser has to answer the join challenge.
-pub const JOIN_ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a browser has to pay for joining.
+pub const JOIN_PAY_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn challenges(attempts: u64) -> Arc<Challenges> {
+    fn challenges(max_points: u64) -> Arc<Challenges> {
+        with_decay(max_points, 0.0)
+    }
+
+    fn with_decay(max_points: u64, decay_percent_per_hour: f64) -> Arc<Challenges> {
         Arc::new(Challenges::new(Settings {
             memory_kib: 64,
-            join_attempts: attempts,
-            upload_attempts: attempts,
-            upload_attempts_per_mb: 10,
-            message_attempts: attempts,
-            download_attempts: attempts,
-            download_attempts_per_mb: 10,
+            costs: Costs {
+                join: 1500,
+                message: 500,
+                upload: 1000,
+                upload_per_mb: 100,
+                download: 200,
+                download_per_mb: 50,
+            },
+            max_points,
+            decay_percent_per_hour,
         }))
     }
 
@@ -303,129 +377,142 @@ mod tests {
     }
 
     const IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    const POOL: &str = "0123456789abcdef0123456789abcdef";
 
     #[tokio::test]
-    async fn a_solved_challenge_counts_once() {
-        let challenges = challenges(20);
-        let c = challenges.issue(Purpose::Join, 0);
-        let nonce = solve(&c);
+    async fn solved_puzzles_become_points_to_spend() {
+        let challenges = challenges(2500);
+        assert_eq!(challenges.points(POOL), 0);
+        for expected in [1000, 2000, 2500] {
+            let c = challenges.issue();
+            let nonce = solve(&c);
+            // Up to the maximum.
+            assert_eq!(
+                challenges.deposit(POOL, &c.challenge, nonce, IP).await,
+                Ok(expected)
+            );
+        }
+        assert_eq!(challenges.spend(POOL, 1500), Ok(1000));
         assert_eq!(
-            challenges.check(&c.challenge, nonce, IP).await,
-            Ok(Purpose::Join)
+            challenges.spend(POOL, 1500),
+            Err(Short {
+                points: 1000,
+                cost: 1500
+            })
         );
-        assert_eq!(
-            challenges.check(&c.challenge, nonce, IP).await,
-            Err("the challenge was already used")
+        challenges.refund(POOL, 100);
+        assert_eq!(challenges.points(POOL), 1100);
+        // Another pool has nothing.
+        assert!(
+            challenges
+                .spend("ffffffffffffffffffffffffffffffff", 1)
+                .is_err()
         );
     }
 
     #[tokio::test]
-    async fn wrong_answers_and_forged_challenges_are_refused() {
-        let challenges = challenges(1000);
-        let c = challenges.issue(Purpose::Join, 0);
+    async fn each_puzzle_counts_once_and_must_be_ours() {
+        let challenges = challenges(100_000);
+        let c = challenges.issue();
         let nonce = solve(&c);
-        // Almost every other nonce is wrong at 1000 attempts.
+        assert!(
+            challenges
+                .deposit(POOL, &c.challenge, nonce, IP)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            challenges.deposit(POOL, &c.challenge, nonce, IP).await,
+            Err("the challenge was already used")
+        );
+
+        let c = challenges.issue();
+        let nonce = solve(&c);
         let wrong = (nonce + 1..)
             .find(|&n| {
-                !pow::Solver::new(64)
-                    .unwrap()
-                    .attempt(c.challenge.as_bytes(), n, pow::target(1000))
+                !pow::Solver::new(64).unwrap().attempt(
+                    c.challenge.as_bytes(),
+                    n,
+                    pow::target(PUZZLE_ATTEMPTS),
+                )
             })
             .unwrap();
         assert_eq!(
-            challenges.check(&c.challenge, wrong, IP).await,
+            challenges.deposit(POOL, &c.challenge, wrong, IP).await,
             Err("wrong answer")
         );
-
         // A shortened signature.
         let (body, signature) = c.challenge.rsplit_once('.').unwrap();
         let short = format!("{body}.{}", &signature[..2]);
         assert_eq!(
-            challenges.check(&short, nonce, IP).await,
+            challenges.deposit(POOL, &short, nonce, IP).await,
             Err("invalid challenge")
         );
-
-        // Lowering the difficulty breaks the signature.
-        let easier = c.challenge.replacen(".1000.", ".1.", 1);
+        // Making it easier breaks the signature.
+        let easier = c.challenge.replacen("1000.", "1.", 1);
         assert_eq!(
-            challenges.check(&easier, 0, IP).await,
+            challenges.deposit(POOL, &easier, 0, IP).await,
             Err("invalid challenge")
         );
         // A challenge from another server (another secret).
-        let other = self::challenges(1).issue(Purpose::Join, 0);
+        let other = self::challenges(1000).issue();
+        let nonce = solve(&other);
         assert_eq!(
-            challenges.check(&other.challenge, 0, IP).await,
+            challenges.deposit(POOL, &other.challenge, nonce, IP).await,
             Err("invalid challenge")
         );
     }
 
-    #[tokio::test]
-    async fn uploads_cost_more_for_bigger_files() {
-        let challenges = challenges(5);
-        let c = challenges.issue(Purpose::Upload(3 * 1024 * 1024 + 1), 3 * 1024 * 1024 + 1);
-        assert_eq!(c.attempts, 5 + 4 * 10);
-        let nonce = solve(&c);
-        assert_eq!(
-            challenges.check(&c.challenge, nonce, IP).await,
-            Ok(Purpose::Upload(3 * 1024 * 1024 + 1))
-        );
+    #[test]
+    fn points_slowly_fade() {
+        let challenges = with_decay(100_000, 10.0);
+        let pool = Pool {
+            points: 1000.0,
+            updated: Instant::now(),
+        };
+        let later = |hours: u64| pool.updated + Duration::from_secs(hours * 3600);
+        assert_eq!(challenges.points_at(&pool, later(0)).round(), 1000.0);
+        assert_eq!(challenges.points_at(&pool, later(1)).round(), 900.0);
+        assert_eq!(challenges.points_at(&pool, later(2)).round(), 810.0);
     }
 
-    #[tokio::test]
-    async fn a_download_challenge_unlocks_its_file_for_a_while() {
-        let challenges = challenges(5);
-        let file = 0xabcd_u128;
-        let c = challenges.issue(Purpose::Download(file), 10);
-        let nonce = solve(&c);
-        // Not for another file.
-        assert_eq!(
-            challenges
-                .check_download(&c.challenge, nonce, file + 1, IP)
-                .await,
-            Err("wrong challenge")
-        );
-        let c = challenges.issue(Purpose::Download(file), 10);
-        let nonce = solve(&c);
-        for _ in 0..3 {
-            assert_eq!(
-                challenges
-                    .check_download(&c.challenge, nonce, file, IP)
-                    .await,
-                Ok(())
-            );
-        }
-        // Only for whoever solved it.
-        let other: IpAddr = "10.1.2.3".parse().unwrap();
+    #[test]
+    fn bigger_files_cost_more() {
+        let challenges = challenges(100_000);
+        let costs = challenges.costs();
+        assert_eq!(costs.upload(1), 1100);
+        assert_eq!(costs.upload(3 * MIB + 1), 1400);
+        assert_eq!(costs.download(10 * MIB), 700);
+    }
+
+    #[test]
+    fn download_tickets_work_for_their_file_and_address_only() {
+        let challenges = challenges(100_000);
+        let file = "ab".repeat(16);
+        let ticket = challenges.ticket(&file, IP);
+        assert_eq!(challenges.check_ticket(&ticket, &file, IP), Ok(()));
+        let other_ip: IpAddr = "10.1.2.3".parse().unwrap();
+        assert!(challenges.check_ticket(&ticket, &file, other_ip).is_err());
         assert!(
             challenges
-                .check_download(&c.challenge, nonce, file, other)
-                .await
+                .check_ticket(&ticket, &"cd".repeat(16), IP)
                 .is_err()
         );
-        // A message challenge is no download ticket.
-        let m = challenges.issue(Purpose::Message, 0);
-        let nonce = solve(&m);
-        assert_eq!(
-            challenges
-                .check_download(&m.challenge, nonce, file, IP)
-                .await,
-            Err("wrong challenge")
-        );
+        // A later expiry breaks the signature.
+        let (_, signature) = ticket.split_once('.').unwrap();
+        let forged = format!("{}.{signature}", unix_secs() + 99_999);
+        assert!(challenges.check_ticket(&forged, &file, IP).is_err());
     }
 
     #[tokio::test]
     async fn answers_per_client_are_limited() {
-        let challenges = challenges(1);
-        for _ in 0..ANSWERS_PER_MINUTE {
-            let c = challenges.issue(Purpose::Join, 0);
-            assert!(challenges.check(&c.challenge, 0, IP).await.is_ok());
-        }
-        // The limit refills a little while the test runs.
+        let challenges = challenges(u64::MAX);
+        // Wrong answers count too (and are quick to make).
         let mut refused = false;
-        for _ in 0..50 {
-            let c = challenges.issue(Purpose::Join, 0);
-            if challenges.check(&c.challenge, 0, IP).await
-                == Err("too many attempts, try again in a minute")
+        for _ in 0..ANSWERS_PER_MINUTE + 50 {
+            let c = challenges.issue();
+            if challenges.deposit(POOL, &c.challenge, 0, IP).await
+                == Err("too many answers, try again in a minute")
             {
                 refused = true;
                 break;

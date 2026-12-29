@@ -28,9 +28,7 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::{
-    AppState,
-    challenge::Purpose,
-    is_valid_room_name,
+    AppState, is_valid_room_name,
     storage::{Reservation, StorageFull},
     throttle::ClientIp,
 };
@@ -112,25 +110,6 @@ pub async fn upload(
         return (StatusCode::FORBIDDEN, "you are not connected to this room").into_response();
     };
 
-    // The solved puzzle for this upload says how big the file may be.
-    let mut allowed_bytes = state.max_upload_bytes;
-    if let Some(challenges) = &state.challenges {
-        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-        let (Some(challenge), Some(nonce)) = (
-            header("x-challenge"),
-            header("x-nonce").and_then(|n| n.parse::<u64>().ok()),
-        ) else {
-            return (StatusCode::FORBIDDEN, "missing the answer to the challenge").into_response();
-        };
-        match challenges.check(challenge, nonce, ip).await {
-            Ok(Purpose::Upload(bytes)) => allowed_bytes = allowed_bytes.min(bytes),
-            Ok(_) => {
-                return (StatusCode::FORBIDDEN, "wrong challenge").into_response();
-            }
-            Err(reason) => return (StatusCode::FORBIDDEN, reason).into_response(),
-        }
-    }
-
     // Reserve space before receiving anything, so uploads can never take
     // more than the storage limit, even several at once. The request size
     // is a little more than the file's (multipart headers).
@@ -150,6 +129,16 @@ pub async fn upload(
         }
     };
 
+    // Paid from the uploader's points by size (see challenge.rs); the
+    // request is a little bigger than the file, which browsers allow for.
+    let mut points_left = None;
+    if let (Some(challenges), Some(pool)) = (&state.challenges, &uploader.pool) {
+        match challenges.spend(pool, challenges.costs().upload(max_bytes)) {
+            Ok(left) => points_left = Some(left),
+            Err(_) => return (StatusCode::PAYMENT_REQUIRED, "not enough points").into_response(),
+        }
+    }
+
     let mut field = loop {
         match multipart.next_field().await {
             Ok(Some(field)) if field.name() == Some("file") => break field,
@@ -163,7 +152,7 @@ pub async fn upload(
     let id = uuid::Uuid::new_v4().simple().to_string();
     let data_path = state.upload_dir.join(&id);
 
-    let size = match save_field(&mut field, &data_path, max_bytes.min(allowed_bytes)).await {
+    let size = match save_field(&mut field, &data_path, max_bytes).await {
         Ok(size) if size > 0 => size,
         result => {
             let _ = tokio::fs::remove_file(&data_path).await;
@@ -192,64 +181,59 @@ pub async fn upload(
         return (StatusCode::CONFLICT, reason).into_response();
     }
     tracing::info!(room, member = uploader.id, %ip, file = info.id, size, name = %info.name, "uploaded");
-    Json(info).into_response()
-}
-
-#[derive(Deserialize)]
-pub struct ChallengeRequest {
-    /// Size of the file to upload, in bytes.
-    size: u64,
-}
-
-/// `POST /api/rooms/{room}/challenge`: the puzzle to solve before
-/// uploading a file of `size` bytes, or null if none is needed.
-pub async fn upload_challenge(
-    State(state): State<Arc<AppState>>,
-    Path(room): Path<String>,
-    headers: HeaderMap,
-    Json(request): Json<ChallengeRequest>,
-) -> Response {
-    let token = headers
-        .get("x-member-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if state.rooms.member_by_token(&room, token).is_none() {
-        return (StatusCode::FORBIDDEN, "you are not connected to this room").into_response();
+    let mut response = Json(info).into_response();
+    if let Some(left) = points_left {
+        response.headers_mut().insert("x-points", left.into());
     }
-    if request.size > state.max_upload_bytes {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "file is too large").into_response();
-    }
-    let challenge = state
-        .challenges
-        .as_ref()
-        .map(|c| c.issue(Purpose::Upload(request.size), request.size));
-    Json(challenge).into_response()
+    response
 }
 
-/// `POST /api/rooms/{room}/files/{id}/challenge`: the puzzle to solve
-/// before downloading a file, or null if none is needed. Only for members
-/// of a room.
-pub async fn download_challenge(
+#[derive(Serialize)]
+struct Unlocked {
+    /// The file's address, with proof that it was paid for.
+    url: String,
+    /// Points left.
+    points: u64,
+}
+
+/// `POST /api/rooms/{room}/files/{id}/unlock`: pays for downloading a file
+/// from the member's points (more for bigger files), giving a link that
+/// works for an hour from this address. Only for members of a room.
+pub async fn unlock(
     State(state): State<Arc<AppState>>,
     Path((room, id)): Path<(String, String)>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
     headers: HeaderMap,
 ) -> Response {
     let token = headers
         .get("x-member-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if state.rooms.member_by_token(&room, token).is_none() {
+    let Some(member) = state.rooms.member_by_token(&room, token) else {
         return (StatusCode::FORBIDDEN, "you are not connected to this room").into_response();
-    }
+    };
     let info = match find_file(&state, &id) {
         Ok(info) => info,
         Err(response) => return response,
     };
-    let challenge = state.challenges.as_ref().map(|c| {
-        let file = u128::from_str_radix(&info.id, 16).expect("file ids are hex");
-        c.issue(Purpose::Download(file), info.size)
-    });
-    Json(challenge).into_response()
+    let (Some(challenges), Some(pool)) = (&state.challenges, &member.pool) else {
+        return Json(Unlocked {
+            url: info.url,
+            points: 0,
+        })
+        .into_response();
+    };
+    match challenges.spend(pool, challenges.costs().download(info.size)) {
+        Ok(points) => {
+            let ticket = challenges.ticket(&info.id, ip);
+            Json(Unlocked {
+                url: format!("{}?t={ticket}", info.url),
+                points,
+            })
+            .into_response()
+        }
+        Err(_) => (StatusCode::PAYMENT_REQUIRED, "not enough points").into_response(),
+    }
 }
 
 /// A live file's details, or the response saying why there is none.
@@ -270,12 +254,11 @@ fn find_file(state: &AppState, id: &str) -> Result<FileInfo, Response> {
     }
 }
 
-/// The answer to a download challenge, in the file's address (so images
-/// and videos can be shown with it): `?c=<challenge>&n=<nonce>`.
+/// Proof that a download was paid for, in the file's address (so images
+/// and videos can be shown with it): `?t=<ticket>` (see `unlock`).
 #[derive(Deserialize)]
 pub struct DownloadProof {
-    c: Option<String>,
-    n: Option<u64>,
+    t: Option<String>,
 }
 
 /// An uploaded file waiting to be sent with a message. It keeps its space
@@ -342,15 +325,14 @@ pub async fn download(
         Err(response) => return response,
     };
     if let Some(challenges) = &state.challenges {
-        let (Some(challenge), Some(nonce)) = (&proof.c, proof.n) else {
+        let Some(ticket) = &proof.t else {
             return (
                 StatusCode::FORBIDDEN,
-                "open this file from the chat (downloads need a solved challenge)",
+                "open this file from the chat (downloads are paid with points)",
             )
                 .into_response();
         };
-        let file = u128::from_str_radix(&info.id, 16).expect("file ids are hex");
-        if let Err(reason) = challenges.check_download(challenge, nonce, file, ip).await {
+        if let Err(reason) = challenges.check_ticket(ticket, &info.id, ip) {
             return (StatusCode::FORBIDDEN, reason).into_response();
         }
     }
