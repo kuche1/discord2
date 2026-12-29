@@ -13,7 +13,7 @@
 use std::{path::Path as FsPath, sync::Arc};
 
 use axum::{
-    Json,
+    Extension, Json,
     body::Body,
     extract::{Multipart, Path, Request, State, multipart::Field},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -24,7 +24,7 @@ use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use crate::{AppState, is_valid_room_name, storage::StorageFull};
+use crate::{AppState, is_valid_room_name, storage::StorageFull, throttle::ClientIp};
 
 const MAX_FILE_NAME_CHARS: usize = 200;
 
@@ -88,6 +88,7 @@ pub fn file_info(id: String, name: String, size: u64, mime: String, deleted: boo
 pub async fn upload(
     State(state): State<Arc<AppState>>,
     Path(room): Path<String>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
@@ -156,7 +157,7 @@ pub async fn upload(
         let _ = tokio::fs::remove_file(&data_path).await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    tracing::info!(room, member = uploader.id, file = info.id, size, name = %info.name, "uploaded");
+    tracing::info!(room, member = uploader.id, %ip, file = info.id, size, name = %info.name, "uploaded");
     Json(info).into_response()
 }
 

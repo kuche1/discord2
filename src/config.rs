@@ -63,6 +63,52 @@ const SETTINGS: &[Setting] = &[
 runs on the same machine)."#,
     },
     Setting {
+        section: "server",
+        key: "trusted_proxies",
+        default: "[]",
+        about: r#"Addresses of reverse proxies in front of this server, e.g.
+["127.0.0.1"]. Connections from them are counted (for speed limits) by
+the client address the proxy reports in server.client_ip_header.
+From anyone else that header is ignored, since it is easy to fake."#,
+    },
+    Setting {
+        section: "server",
+        key: "client_ip_header",
+        default: r#""X-Forwarded-For""#,
+        about: r#"The header in which the trusted proxies report the client's address:
+a comma-separated list of addresses where the proxy adds the client's
+at the end (X-Forwarded-For, used by most proxies), or a single address
+(e.g. "X-Real-IP", or "CF-Connecting-IP" for Cloudflare)."#,
+    },
+    Setting {
+        section: "network",
+        key: "client_upload_kib_s",
+        default: "10240",
+        about: "Speed limits for all traffic through the server (pages, chat, uploads,
+downloads), in KiB per second; 0 = no limit. Voice and screen sharing
+go directly between browsers and are not limited.
+
+Most each client (IP address) may send to the server.",
+    },
+    Setting {
+        section: "network",
+        key: "client_download_kib_s",
+        default: "10240",
+        about: "Most the server sends to each client (IP address).",
+    },
+    Setting {
+        section: "network",
+        key: "server_upload_kib_s",
+        default: "102400",
+        about: "Most all clients together may send to the server.",
+    },
+    Setting {
+        section: "network",
+        key: "server_download_kib_s",
+        default: "102400",
+        about: "Most the server sends to all clients together.",
+    },
+    Setting {
         section: "rooms",
         key: "default",
         default: r#""general""#,
@@ -195,6 +241,7 @@ fn defaults_file() -> String {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
+    pub network: NetworkConfig,
     pub rooms: RoomsConfig,
     pub chat: ChatConfig,
     pub uploads: UploadsConfig,
@@ -213,6 +260,17 @@ pub struct WebrtcConfig {
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub bind: SocketAddr,
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+    pub client_ip_header: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    pub client_upload_kib_s: u64,
+    pub client_download_kib_s: u64,
+    pub server_upload_kib_s: u64,
+    pub server_download_kib_s: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -449,6 +507,12 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
 
     let config: Config = toml_edit::de::from_document(values).map_err(|e| e.to_string())?;
 
+    if axum::http::HeaderName::try_from(&config.server.client_ip_header).is_err() {
+        return Err(format!(
+            "server.client_ip_header {:?} is not a valid header name",
+            config.server.client_ip_header
+        ));
+    }
     if !crate::is_valid_room_name(&config.rooms.default) {
         return Err(format!(
             "rooms.default {:?} is not a valid room name: use letters, digits, \"-\" and \"_\" (1-64)",
@@ -619,6 +683,13 @@ mod tests {
         assert!(check("chat.keep_days = -1").contains("keep_days"));
         assert!(check("rooms.default = \"has space\"").contains("rooms.default"));
         assert!(check("rooms.default = \"\"").contains("rooms.default"));
+        assert!(check("server.trusted_proxies = [\"localhost\"]").contains("trusted_proxies"));
+        assert!(check("network.client_upload_kib_s = -1").contains("client_upload_kib_s"));
+        resolve(&doc("server.trusted_proxies = [\"127.0.0.1\", \"::1\"]")).unwrap();
+        assert!(check("server.client_ip_header = \"has space\"").contains("client_ip_header"));
+        assert!(check("server.client_ip_header = \"\"").contains("client_ip_header"));
+        resolve(&doc("server.client_ip_header = \"X-Real-IP\"")).unwrap();
+        resolve(&doc("network.server_download_kib_s = 0")).unwrap();
         resolve(&doc("webrtc.stun_servers = []")).unwrap();
         resolve(&doc("chat.keep_days = 0\nuploads.keep_days = 0")).unwrap();
     }

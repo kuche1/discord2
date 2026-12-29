@@ -12,6 +12,7 @@
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -20,6 +21,7 @@ use std::{
 };
 
 use axum::{
+    Extension,
     extract::{
         Path, Query, State,
         ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
@@ -36,6 +38,7 @@ use crate::{
     files::FileInfo,
     is_valid_room_name,
     storage::{Storage, StoreError},
+    throttle::ClientIp,
 };
 
 pub type MemberId = u64;
@@ -276,6 +279,7 @@ impl Rooms {
         name: String,
         tx: mpsc::Sender<Utf8Bytes>,
         settings: &ClientSettings,
+        ip: IpAddr,
     ) -> MemberInfo {
         let me = MemberInfo {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
@@ -330,7 +334,7 @@ impl Rooms {
         };
         room.members[&me.id].send(me.id, encode(&welcome));
 
-        tracing::info!(room = room_name, member = me.id, name = %me.name, "joined");
+        tracing::info!(room = room_name, member = me.id, name = %me.name, %ip, "joined");
         me
     }
 
@@ -535,6 +539,7 @@ pub async fn ws_handler(
     Path(room): Path<String>,
     Query(q): Query<JoinQuery>,
     State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
 ) -> Response {
     if !is_valid_room_name(&room) {
         return (StatusCode::BAD_REQUEST, "invalid room name").into_response();
@@ -547,16 +552,22 @@ pub async fn ws_handler(
             .into_response();
     };
     ws.max_message_size(state.rooms.max_ws_message_bytes())
-        .on_upgrade(move |socket| handle_socket(socket, state, room, name))
+        .on_upgrade(move |socket| handle_socket(socket, state, room, name, ip))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, room: String, name: String) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    room: String,
+    name: String,
+    ip: IpAddr,
+) {
     let (tx, mut rx) = mpsc::channel(OUTGOING_QUEUE);
     let settings = ClientSettings {
         max_upload_bytes: state.max_upload_bytes,
         stun_servers: &state.stun_servers,
     };
-    let me = state.rooms.join(&room, name, tx, &settings);
+    let me = state.rooms.join(&room, name, tx, &settings, ip);
 
     loop {
         tokio::select! {

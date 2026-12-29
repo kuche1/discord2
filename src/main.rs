@@ -3,6 +3,7 @@ mod db;
 mod files;
 mod room;
 mod storage;
+mod throttle;
 
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -158,6 +159,7 @@ async fn main() -> ExitCode {
         .route("/files/{id}/{name}", get(files::download))
         // CSS, JS and other assets.
         .nest_service("/static", ServeDir::new(STATIC_DIR))
+        .layer(axum::middleware::from_fn(throttle::identify_client))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
@@ -169,6 +171,24 @@ async fn main() -> ExitCode {
         }
     };
     tracing::info!("listening on http://{addr} (max upload {max_upload_mb} MiB)");
+    let network = &config.network;
+    let rate = |kib_s: u64| (kib_s > 0).then_some(kib_s * 1024);
+    let throttle = Arc::new(throttle::Throttle::new(
+        throttle::Rates {
+            upload: rate(network.server_upload_kib_s),
+            download: rate(network.server_download_kib_s),
+        },
+        throttle::Rates {
+            upload: rate(network.client_upload_kib_s),
+            download: rate(network.client_download_kib_s),
+        },
+        config.server.trusted_proxies.clone(),
+        // Checked when the config was loaded.
+        axum::http::HeaderName::try_from(&config.server.client_ip_header)
+            .expect("valid header name"),
+    ));
+    let listener = throttle::ThrottledListener::new(listener, throttle);
+    let app = app.into_make_service_with_connect_info::<throttle::ConnInfo>();
     if let Err(e) = axum::serve(listener, app).await {
         tracing::error!("server error: {e}");
         return ExitCode::FAILURE;
