@@ -182,6 +182,18 @@ async fn main() -> ExitCode {
         tokio::spawn(stun::run(socket, throttle.clone(), turn.clone()));
     }
 
+    let challenges = config.challenge.enabled.then(|| {
+        Arc::new(challenge::Challenges::new(challenge::Settings {
+            memory_kib: config.challenge.memory_kib,
+            join_attempts: config.challenge.join_attempts,
+            upload_attempts: config.challenge.upload_attempts,
+            upload_attempts_per_mb: config.challenge.upload_attempts_per_mb,
+            message_attempts: config.challenge.message_attempts,
+            download_attempts: config.challenge.download_attempts,
+            download_attempts_per_mb: config.challenge.download_attempts_per_mb,
+        }))
+    });
+
     let state = Arc::new(AppState {
         rooms: room::Rooms::new(
             storage.clone(),
@@ -190,6 +202,7 @@ async fn main() -> ExitCode {
                 config.chat.rate_limit_messages,
                 config.chat.rate_limit_seconds,
             ),
+            challenges.clone(),
         ),
         storage,
         db,
@@ -197,14 +210,7 @@ async fn main() -> ExitCode {
         max_upload_bytes: config.uploads.max_file_size_mb * MIB,
         stun_servers: config.webrtc.stun_servers.clone(),
         stun_port: config.stun.enabled.then_some(config.stun.bind.port()),
-        challenges: config.challenge.enabled.then(|| {
-            Arc::new(challenge::Challenges::new(challenge::Settings {
-                memory_kib: config.challenge.memory_kib,
-                join_attempts: config.challenge.join_attempts,
-                upload_attempts: config.challenge.upload_attempts,
-                upload_attempts_per_mb: config.challenge.upload_attempts_per_mb,
-            }))
-        }),
+        challenges: challenges.clone(),
         turn,
     });
     // Deletes old messages and files, now and then every minute.
@@ -233,6 +239,11 @@ async fn main() -> ExitCode {
         )
         // The puzzle to solve before an upload.
         .route("/api/rooms/{room}/challenge", post(files::upload_challenge))
+        // The puzzle to solve before a download.
+        .route(
+            "/api/rooms/{room}/files/{id}/challenge",
+            post(files::download_challenge),
+        )
         .route("/files/{id}/{name}", get(files::download))
         // CSS, JS and other assets.
         // Browsers check for a newer version on every load (a quick "not

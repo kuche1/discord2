@@ -188,7 +188,7 @@ audio.media { width: min(400px, 100%); }
 }
 #attachments[hidden] { display: none; }
 #attachments.queued::after {
-  content: "Sends when the uploads finish (Esc to cancel)";
+  content: "Sending… (Esc to cancel)";
   color: var(--muted);
   font-size: 12px;
 }

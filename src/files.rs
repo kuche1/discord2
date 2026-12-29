@@ -18,7 +18,7 @@ use std::{
 use axum::{
     Extension, Json,
     body::Body,
-    extract::{Multipart, Path, Request, State, multipart::Field},
+    extract::{Multipart, Path, Query, Request, State, multipart::Field},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -124,7 +124,7 @@ pub async fn upload(
         };
         match challenges.check(challenge, nonce, ip).await {
             Ok(Purpose::Upload(bytes)) => allowed_bytes = allowed_bytes.min(bytes),
-            Ok(Purpose::Join) => {
+            Ok(_) => {
                 return (StatusCode::FORBIDDEN, "wrong challenge").into_response();
             }
             Err(reason) => return (StatusCode::FORBIDDEN, reason).into_response(),
@@ -222,8 +222,60 @@ pub async fn upload_challenge(
     let challenge = state
         .challenges
         .as_ref()
-        .map(|c| c.issue(Purpose::Upload(request.size)));
+        .map(|c| c.issue(Purpose::Upload(request.size), request.size));
     Json(challenge).into_response()
+}
+
+/// `POST /api/rooms/{room}/files/{id}/challenge`: the puzzle to solve
+/// before downloading a file, or null if none is needed. Only for members
+/// of a room.
+pub async fn download_challenge(
+    State(state): State<Arc<AppState>>,
+    Path((room, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let token = headers
+        .get("x-member-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if state.rooms.member_by_token(&room, token).is_none() {
+        return (StatusCode::FORBIDDEN, "you are not connected to this room").into_response();
+    }
+    let info = match find_file(&state, &id) {
+        Ok(info) => info,
+        Err(response) => return response,
+    };
+    let challenge = state.challenges.as_ref().map(|c| {
+        let file = u128::from_str_radix(&info.id, 16).expect("file ids are hex");
+        c.issue(Purpose::Download(file), info.size)
+    });
+    Json(challenge).into_response()
+}
+
+/// A live file's details, or the response saying why there is none.
+fn find_file(state: &AppState, id: &str) -> Result<FileInfo, Response> {
+    if !is_valid_file_id(id) {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    match state.db.file(id) {
+        Ok(Some(info)) if info.deleted => {
+            Err((StatusCode::GONE, "this file was deleted").into_response())
+        }
+        Ok(Some(info)) => Ok(info),
+        Ok(None) => Err((StatusCode::NOT_FOUND, "no such file").into_response()),
+        Err(e) => {
+            tracing::error!(file = id, "failed to look up file: {e}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
+/// The answer to a download challenge, in the file's address (so images
+/// and videos can be shown with it): `?c=<challenge>&n=<nonce>`.
+#[derive(Deserialize)]
+pub struct DownloadProof {
+    c: Option<String>,
+    n: Option<u64>,
 }
 
 /// An uploaded file waiting to be sent with a message. It keeps its space
@@ -281,21 +333,26 @@ async fn save_field(field: &mut Field<'_>, path: &FsPath, max_bytes: u64) -> Res
 pub async fn download(
     State(state): State<Arc<AppState>>,
     Path((id, _name)): Path<(String, String)>,
+    Query(proof): Query<DownloadProof>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
     request: Request,
 ) -> Response {
-    if !is_valid_file_id(&id) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let info = match state.db.file(&id) {
-        Ok(Some(info)) => info,
-        Ok(None) => return (StatusCode::NOT_FOUND, "no such file").into_response(),
-        Err(e) => {
-            tracing::error!(file = id, "failed to look up file: {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
+    let info = match find_file(&state, &id) {
+        Ok(info) => info,
+        Err(response) => return response,
     };
-    if info.deleted {
-        return (StatusCode::GONE, "this file was deleted").into_response();
+    if let Some(challenges) = &state.challenges {
+        let (Some(challenge), Some(nonce)) = (&proof.c, proof.n) else {
+            return (
+                StatusCode::FORBIDDEN,
+                "open this file from the chat (downloads need a solved challenge)",
+            )
+                .into_response();
+        };
+        let file = u128::from_str_radix(&info.id, 16).expect("file ids are hex");
+        if let Err(reason) = challenges.check_download(challenge, nonce, file, ip).await {
+            return (StatusCode::FORBIDDEN, reason).into_response();
+        }
     }
 
     // ServeFile handles Range requests (seeking in videos) and caching headers.

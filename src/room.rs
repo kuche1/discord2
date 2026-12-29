@@ -69,6 +69,8 @@ pub struct Rooms {
     storage: Arc<Storage>,
     max_message_chars: usize,
     limiter: RateLimiter,
+    /// Proof of work, if required (see `challenge.rs`).
+    challenges: Option<Arc<Challenges>>,
 }
 
 #[derive(Default)]
@@ -145,6 +147,8 @@ enum ServerMsg<'a> {
         stun_servers: &'a [String],
         stun_port: Option<u16>,
         turn: Option<&'a turn::Credentials>,
+        /// Whether each message and download needs a solved challenge.
+        challenges: bool,
     },
     Joined {
         member: &'a MemberInfo,
@@ -202,6 +206,11 @@ enum ServerMsg<'a> {
         #[serde(flatten)]
         challenge: &'a Challenge,
     },
+    /// Solve this before sending a message (asked for with NewChallenge).
+    MessageChallenge {
+        #[serde(flatten)]
+        challenge: &'a Challenge,
+    },
     /// Not let in; the connection closes.
     Refused {
         reason: &'a str,
@@ -228,7 +237,11 @@ enum ClientMsg {
         text: String,
         #[serde(default)]
         files: Vec<String>,
+        // Also `challenge` and `nonce`: the solved message challenge,
+        // checked before (see `check_message_proof`).
     },
+    /// Give me a challenge for my next message.
+    NewChallenge,
     /// Send me the messages older than message id `before`.
     History { before: i64 },
     /// Delete a file I uploaded but no longer want to send.
@@ -296,13 +309,19 @@ impl Member {
 }
 
 impl Rooms {
-    pub fn new(storage: Arc<Storage>, max_message_chars: usize, limiter: RateLimiter) -> Rooms {
+    pub fn new(
+        storage: Arc<Storage>,
+        max_message_chars: usize,
+        limiter: RateLimiter,
+        challenges: Option<Arc<Challenges>>,
+    ) -> Rooms {
         Rooms {
             rooms: Mutex::default(),
             next_id: AtomicU64::new(0),
             storage,
             max_message_chars,
             limiter,
+            challenges,
         }
     }
 
@@ -380,6 +399,7 @@ impl Rooms {
             stun_servers: settings.stun_servers,
             stun_port: settings.stun_port,
             turn: settings.turn,
+            challenges: self.challenges.is_some(),
         };
         room.members[&me.id].send(me.id, encode(&welcome));
 
@@ -417,6 +437,19 @@ impl Rooms {
                 id,
                 name: m.name.clone(),
             })
+    }
+
+    /// Tells a member their chat message was refused (see `ServerMsg::Rejected`).
+    pub fn reject_chat(&self, room_name: &str, id: MemberId, reason: &str) {
+        let rooms = self.rooms.lock().unwrap();
+        if let Some(m) = rooms.get(room_name).and_then(|r| r.members.get(&id)) {
+            let msg = ServerMsg::Rejected {
+                reason,
+                retry_after_ms: None,
+                files_kept: true,
+            };
+            m.send(id, encode(&msg));
+        }
     }
 
     /// Keeps an uploaded file until its uploader (the member holding
@@ -467,6 +500,15 @@ impl Rooms {
         };
 
         match msg {
+            ClientMsg::NewChallenge => {
+                if let (Some(challenges), Some(m)) = (&self.challenges, room.members.get(&me.id)) {
+                    let challenge = challenges.issue(Purpose::Message, 0);
+                    let msg = ServerMsg::MessageChallenge {
+                        challenge: &challenge,
+                    };
+                    m.send(me.id, encode(&msg));
+                }
+            }
             ClientMsg::Chat { text, files } => {
                 let text = text.trim();
                 if text.is_empty() && files.is_empty() {
@@ -700,7 +742,13 @@ async fn handle_socket(
                 None => break,
             },
             incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Text(text))) => state.rooms.handle_client_text(&room, &me, &text),
+                Some(Ok(Message::Text(text))) => {
+                    if let Err(reason) = check_message_proof(&state, &text, ip).await {
+                        state.rooms.reject_chat(&room, me.id, reason);
+                        continue;
+                    }
+                    state.rooms.handle_client_text(&room, &me, &text);
+                }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {} // ping/pong handled by axum; binary ignored
             },
@@ -710,13 +758,43 @@ async fn handle_socket(
     state.rooms.leave(&room, me.id);
 }
 
+/// For a chat message: checks its solved challenge, if they are required.
+/// It is checked here, before the rooms are locked, as checking takes a
+/// moment.
+async fn check_message_proof(state: &AppState, raw: &str, ip: IpAddr) -> Result<(), &'static str> {
+    let Some(challenges) = &state.challenges else {
+        return Ok(());
+    };
+    #[derive(Deserialize)]
+    struct Peek {
+        #[serde(rename = "type")]
+        kind: String,
+        challenge: Option<String>,
+        nonce: Option<String>,
+    }
+    let Ok(peek) = serde_json::from_str::<Peek>(raw) else {
+        return Ok(()); // malformed: refused later
+    };
+    if peek.kind != "chat" {
+        return Ok(());
+    }
+    let (Some(challenge), Some(nonce)) = (peek.challenge, peek.nonce.and_then(|n| n.parse().ok()))
+    else {
+        return Err("the message has no solved challenge");
+    };
+    match challenges.check(&challenge, nonce, ip).await? {
+        Purpose::Message => Ok(()),
+        _ => Err("wrong challenge"),
+    }
+}
+
 /// Sends the join challenge and checks the browser's answer.
 async fn prove_join(
     socket: &mut WebSocket,
     challenges: &Arc<Challenges>,
     ip: IpAddr,
 ) -> Result<(), &'static str> {
-    let challenge = challenges.issue(Purpose::Join);
+    let challenge = challenges.issue(Purpose::Join, 0);
     let msg = encode(&ServerMsg::Challenge {
         challenge: &challenge,
     });
@@ -742,7 +820,7 @@ async fn prove_join(
         .ok_or("expected the answer to the challenge")?;
     match challenges.check(&challenge.challenge, nonce, ip).await? {
         Purpose::Join => Ok(()),
-        Purpose::Upload(_) => Err("wrong challenge"),
+        _ => Err("wrong challenge"),
     }
 }
 

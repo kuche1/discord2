@@ -193,8 +193,8 @@ storage.cleanup_start_percent.",
         key: "enabled",
         default: "true",
         about: "Make browsers solve a puzzle (proof of work) before joining a room
-and before each upload, so automating either takes real computing
-power. A laptop takes a few seconds; the server checks an answer in
+and before each message, upload and download, so automating any of
+them takes real computing power. A laptop takes a few seconds; the server checks an answer in
 about a millisecond.",
     },
     Setting {
@@ -227,6 +227,30 @@ upload_attempts_per_mb for each MiB of the file.",
         default: "100",
         about: "See upload_attempts. With the defaults, a 100 MiB file takes about
 11000 attempts (about 6 seconds on a 4 core laptop).",
+    },
+    Setting {
+        section: "challenge",
+        key: "message_attempts",
+        default: "500",
+        about: "How many attempts each chat message takes on average (about 0.3
+seconds on a 4 core laptop). Browsers solve the next one in the
+background right after sending, so people only wait when they send
+several messages quickly.",
+    },
+    Setting {
+        section: "challenge",
+        key: "download_attempts",
+        default: "200",
+        about: "How many attempts each download takes on average, plus
+download_attempts_per_mb for each MiB of the file. Browsers solve it
+when a file's message comes into view; it then works for that file
+for an hour (also as a link opened in a new tab).",
+    },
+    Setting {
+        section: "challenge",
+        key: "download_attempts_per_mb",
+        default: "50",
+        about: "See download_attempts.",
     },
     Setting {
         section: "webrtc",
@@ -375,6 +399,9 @@ pub struct ChallengeConfig {
     pub join_attempts: u64,
     pub upload_attempts: u64,
     pub upload_attempts_per_mb: u64,
+    pub message_attempts: u64,
+    pub download_attempts: u64,
+    pub download_attempts_per_mb: u64,
 }
 
 #[derive(Debug, Deserialize)]

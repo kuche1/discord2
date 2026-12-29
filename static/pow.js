@@ -7,15 +7,40 @@
 
 const POW_WORKERS = Math.max(1, Math.min(navigator.hardwareConcurrency || 2, 8));
 let powModule = null;              // the compiled WebAssembly, shared by the workers
-let powQueue = Promise.resolve();  // one puzzle at a time: each uses every core
+// One puzzle at a time, as each uses every core; urgent ones go first.
+const powJobs = [];
+let powBusy = false;
 
 /**
  * Solves `{ challenge, attempts, memory_kib }`, reporting progress (0-99,
  * an estimate: the number of attempts it takes varies). Resolves to the
  * answer (a nonce, as a string); rejects with an AbortError if `signal`
- * aborts first.
+ * aborts first. `urgent` puzzles (someone is waiting) skip the queue.
  */
-function solveChallenge(c, onProgress, signal) {
+function solveChallenge(c, onProgress, signal, urgent = false) {
+  return new Promise((resolve, reject) => {
+    const job = { run: () => runPuzzle(c, onProgress, signal).then(resolve, reject) };
+    if (urgent) {
+      // After other urgent ones, before the rest.
+      const firstOther = powJobs.findIndex((j) => !j.urgent);
+      powJobs.splice(firstOther === -1 ? powJobs.length : firstOther, 0, { ...job, urgent });
+    } else {
+      powJobs.push(job);
+    }
+    nextPuzzle();
+  });
+}
+
+function nextPuzzle() {
+  if (powBusy || powJobs.length === 0) return;
+  powBusy = true;
+  powJobs.shift().run().finally(() => {
+    powBusy = false;
+    nextPuzzle();
+  });
+}
+
+function runPuzzle(c, onProgress, signal) {
   const run = async () => {
     if (signal?.aborted) throw new DOMException("cancelled", "AbortError");
     powModule ??= WebAssembly.compileStreaming(fetch("/static/pow.wasm"));
@@ -51,7 +76,5 @@ function solveChallenge(c, onProgress, signal) {
       }
     });
   };
-  const result = powQueue.then(run, run);
-  powQueue = result.catch(() => {});
-  return result;
+  return run();
 }

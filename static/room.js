@@ -15,6 +15,7 @@ let myToken = null;        // secret for uploads, given by the server on join
 let joined = false;        // welcomed into the room on the current connection
 let notLetIn = null;       // why the server refused the current connection
 let connection = null;     // aborts work for the current connection when it ends
+let challengesOn = false;  // each message and download needs a solved puzzle (pow.js)
 let maxUploadBytes = 0;
 let lastMessageId = 0;     // newest stored message shown, to skip repeats after a reconnect
 let oldestMessageId = null; // oldest stored message shown, for loading older ones
@@ -117,9 +118,18 @@ function handle(msg) {
     case "refused":
       notLetIn = msg.reason;
       break;
+    case "message_challenge":
+      challengeWaiter?.(msg);
+      challengeWaiter = null;
+      break;
     case "welcome":
       joined = true;
       setStatus("");
+      challengesOn = msg.challenges;
+      proof = null;
+      challengeWaiter = null;
+      prepareProof();
+      retryFileUnlocks();
       myId = msg.you.id;
       myToken = msg.token;
       maxUploadBytes = msg.max_upload_bytes;
@@ -354,7 +364,11 @@ function formatTime(ms) {
   return date.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + time;
 }
 
-/** One file of a message: a preview for images, video and audio, and a link. */
+/**
+ * One file of a message: a preview for images, video and audio, and a link.
+ * Downloads need a solved puzzle, so the addresses are filled in once it
+ * comes into view and its puzzle is solved (see unlockFile).
+ */
 function buildFile(file) {
   const el = document.createElement("div");
   el.className = "file";
@@ -375,30 +389,31 @@ function buildFile(file) {
     return el;
   }
 
+  const setUrl = []; // what to do with the address once unlocked
   if (file.kind === "image") {
     const link = document.createElement("a");
-    link.href = file.url;
     link.target = "_blank";
     const img = document.createElement("img");
-    img.src = file.url;
     img.alt = file.name;
     img.className = "media";
     link.append(img);
     el.append(link);
+    setUrl.push((url) => { link.href = url; img.src = url; });
   } else if (file.kind === "video" || file.kind === "audio") {
     const media = document.createElement(file.kind);
-    media.src = file.url;
     media.controls = true;
     media.preload = "metadata";
     media.className = "media";
     el.append(media);
+    setUrl.push((url) => { media.src = url; });
   }
 
   const card = document.createElement("div");
   card.className = "file-card";
   const link = document.createElement("a");
-  link.href = file.url;
   link.textContent = file.name;
+  link.href = "#";
+  link.onclick = (e) => { if (link.getAttribute("href") === "#") e.preventDefault(); };
   if (file.kind === "other") link.download = file.name;
   else link.target = "_blank";
   const size = document.createElement("span");
@@ -406,7 +421,73 @@ function buildFile(file) {
   size.textContent = formatSize(file.size);
   card.append(link, size);
   el.append(card);
+  setUrl.push((url) => { link.href = url; });
+
+  el.unlock = () => {
+    el.unlocking = true;
+    size.textContent = `${formatSize(file.size)} · checking…`;
+    unlockFile(file)
+      .then((url) => {
+        size.textContent = formatSize(file.size);
+        for (const set of setUrl) set(url);
+      })
+      .catch((e) => {
+        if (e.name === "AbortError") { // disconnected: try again on reconnecting
+          el.unlocking = false;
+          size.textContent = formatSize(file.size);
+          fileObserver.observe(el);
+        } else {
+          size.textContent = `${formatSize(file.size)} · could not open: ${e.message}`;
+        }
+      });
+  };
+  fileObserver.observe(el);
   return el;
+}
+
+/** Unlocks files as they come into view (or nearly). */
+const fileObserver = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting || !joined) continue;
+    fileObserver.unobserve(entry.target);
+    entry.target.unlock();
+  }
+}, { root: messagesEl, rootMargin: "300px" });
+
+/** After a reconnect: files still to unlock get another look. */
+function retryFileUnlocks() {
+  for (const el of messagesEl.querySelectorAll(".file")) {
+    if (!el.unlock || el.unlocking) continue;
+    fileObserver.unobserve(el);
+    fileObserver.observe(el); // reports right away whether it is in view
+  }
+}
+
+/** File id -> { at, url: Promise of its unlocked address }. */
+const unlockedFiles = new Map();
+
+/**
+ * The address to download a file with: with the answer to its puzzle,
+ * which the server accepts from this browser's address for an hour.
+ */
+function unlockFile(file) {
+  if (!challengesOn) return Promise.resolve(file.url);
+  const known = unlockedFiles.get(file.id);
+  if (known && Date.now() - known.at < 50 * 60 * 1000) return known.url;
+  const url = (async () => {
+    const response = await fetch(
+      `/api/rooms/${encodeURIComponent(room)}/files/${file.id}/challenge`,
+      { method: "POST", headers: { "X-Member-Token": myToken }, signal: connection.signal },
+    );
+    if (!response.ok) throw new Error((await response.text()) || `error ${response.status}`);
+    const challenge = await response.json();
+    if (!challenge) return file.url;
+    const nonce = await solveChallenge(challenge, null, connection.signal);
+    return `${file.url}?c=${encodeURIComponent(challenge.challenge)}&n=${nonce}`;
+  })();
+  unlockedFiles.set(file.id, { at: Date.now(), url });
+  url.catch(() => unlockedFiles.delete(file.id));
+  return url;
 }
 
 function formatSize(bytes) {
@@ -451,14 +532,48 @@ const unconfirmed = [];
 $("composer").onsubmit = (e) => {
   e.preventDefault();
   if (!input.value.trim() && attachments.length === 0) return;
-  if (attachments.some((a) => !a.id)) {
-    // Sent by updateAttachments once the last upload is done.
+  if (attachments.some((a) => !a.id) || !proofReady()) {
+    // Sent by updateAttachments once the uploads and the puzzle are done.
     sendQueued = true;
     updateAttachments();
     return;
   }
   sendMessage();
 };
+
+// Each message needs a solved puzzle. The next one is solved in the
+// background as soon as the previous message is sent, so it is usually
+// ready by the time the next message is.
+
+/** The next message's puzzle: { at (when asked for), ready: { challenge, nonce } or null }. */
+let proof = null;
+let challengeWaiter = null; // takes the server's next "message_challenge"
+
+function prepareProof() {
+  if (!challengesOn || proof) return;
+  const p = { at: Date.now(), ready: null };
+  proof = p;
+  (async () => {
+    const c = await new Promise((resolve) => {
+      challengeWaiter = resolve;
+      send({ type: "new_challenge" });
+    });
+    const nonce = await solveChallenge(c, null, connection.signal, true);
+    if (proof !== p) return;
+    p.ready = { challenge: c.challenge, nonce };
+    updateAttachments();
+  })().catch(() => {
+    if (proof === p) proof = null;
+  });
+}
+
+function proofReady() {
+  if (!challengesOn) return true;
+  // The server's challenges expire after 10 minutes.
+  if (proof && Date.now() - proof.at > 9 * 60 * 1000) proof = null;
+  prepareProof();
+  return proof?.ready != null;
+}
 
 input.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && sendQueued) {
@@ -471,10 +586,13 @@ function sendMessage() {
   sendQueued = false;
   const text = input.value.trim();
   const files = attachments.map((a) => a.id);
-  if ((text || files.length > 0) && send({ type: "chat", text, files })) {
+  const solved = challengesOn ? proof.ready : {};
+  if ((text || files.length > 0) && send({ type: "chat", text, files, ...solved })) {
     unconfirmed.push({ text, files: attachments.map(({ id, name, size }) => ({ id, name, size })) });
     input.value = "";
     for (const a of [...attachments]) removeAttachment(a, false);
+    proof = null;
+    prepareProof(); // for the next message
   }
   updateAttachments();
 }
@@ -509,8 +627,8 @@ function giveBack(sent, { reason, retry_after_ms, files_kept }) {
 
 /** Shows or hides the chips, and sends a waiting message once it can. */
 function updateAttachments() {
-  if (sendQueued && attachments.every((a) => a.id)) return sendMessage();
-  attachmentsEl.hidden = attachments.length === 0;
+  if (sendQueued && attachments.every((a) => a.id) && proofReady()) return sendMessage();
+  attachmentsEl.hidden = attachments.length === 0 && !sendQueued;
   attachmentsEl.classList.toggle("queued", sendQueued);
   input.readOnly = sendQueued; // what is sent is what was there on Enter
 }
