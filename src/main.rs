@@ -3,6 +3,7 @@ mod db;
 mod files;
 mod room;
 mod storage;
+mod stun;
 mod throttle;
 
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
@@ -30,6 +31,8 @@ pub struct AppState {
     pub max_upload_bytes: u64,
     /// STUN servers for screen sharing, passed on to browsers.
     pub stun_servers: Vec<String>,
+    /// Port of the built-in STUN server, if it runs.
+    pub stun_port: Option<u16>,
 }
 
 const USAGE: &str = "\
@@ -130,6 +133,7 @@ async fn main() -> ExitCode {
         upload_dir,
         max_upload_bytes: config.uploads.max_file_size_mb * MIB,
         stun_servers: config.webrtc.stun_servers.clone(),
+        stun_port: config.stun.enabled.then_some(config.stun.bind.port()),
     });
     // Deletes old messages and files, now and then every minute.
     tokio::spawn(storage::run_cleanup(state.clone()));
@@ -170,6 +174,7 @@ async fn main() -> ExitCode {
         }
     };
     tracing::info!("listening on http://{addr}");
+
     let network = &config.network;
     let rate = |kib_s: u64| (kib_s > 0).then_some(kib_s * 1024);
     let throttle = Arc::new(throttle::Throttle::new(
@@ -186,6 +191,21 @@ async fn main() -> ExitCode {
         axum::http::HeaderName::try_from(&config.server.client_ip_header)
             .expect("valid header name"),
     ));
+
+    if config.stun.enabled {
+        let stun_addr = config.stun.bind;
+        match tokio::net::UdpSocket::bind(stun_addr).await {
+            Ok(socket) => {
+                tracing::info!("STUN server on udp://{stun_addr}");
+                tokio::spawn(stun::run(socket, throttle.clone()));
+            }
+            Err(e) => {
+                tracing::error!("could not start the STUN server on udp://{stun_addr}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     let listener = throttle::ThrottledListener::new(listener, throttle);
     let app = app.into_make_service_with_connect_info::<throttle::ConnInfo>();
     if let Err(e) = axum::serve(listener, app).await {

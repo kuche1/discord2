@@ -172,6 +172,27 @@ impl Throttle {
         }
     }
 
+    /// Counts a packet outside the TCP connections (STUN over UDP) against
+    /// the server-wide limits: `received` bytes came in, and answering
+    /// would send `reply` bytes. Returns whether to answer; when the server
+    /// is over a limit the answer is dropped (STUN clients retry).
+    pub fn allow_packet(&self, received: usize, reply: usize) -> bool {
+        let now = Instant::now();
+        // What arrived has used the bandwidth already.
+        if let Some(bucket) = &self.server.upload {
+            bucket.take(received, now);
+        }
+        let over =
+            |bucket: &Option<Bucket>| bucket.as_ref().is_some_and(|b| !b.wait(now).is_zero());
+        if over(&self.server.upload) || over(&self.server.download) {
+            return false;
+        }
+        if let Some(bucket) = &self.server.download {
+            bucket.take(reply, now);
+        }
+        true
+    }
+
     fn client(&self, ip: IpAddr) -> Arc<Buckets> {
         let mut clients = self.clients.lock().unwrap();
         if let Some(buckets) = clients.by_ip.get(&ip).and_then(Weak::upgrade) {
@@ -485,5 +506,26 @@ mod tests {
         );
         headers.insert("x-real-ip", HeaderValue::from_static("9.9.9.9"));
         assert_eq!(throttle.client_ip(proxy, &headers), ip("9.9.9.9"));
+    }
+
+    #[test]
+    fn packets_count_against_the_server_limits() {
+        let rates = Rates {
+            upload: Some(1000),
+            download: Some(1000),
+        };
+        let throttle = Throttle::new(
+            rates,
+            rates,
+            vec![],
+            HeaderName::from_static("x-forwarded-for"),
+        );
+        let mut answered = 0;
+        for _ in 0..100 {
+            answered += throttle.allow_packet(20, 32) as usize;
+        }
+        // One second's worth: 1000 bytes of replies (32 each), a few more
+        // while the buckets go slightly negative.
+        assert!((30..=33).contains(&answered), "{answered}");
     }
 }

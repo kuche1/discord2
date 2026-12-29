@@ -176,12 +176,31 @@ storage.cleanup_start_percent.",
     Setting {
         section: "webrtc",
         key: "stun_servers",
-        default: r#"["stun:stun.l.google.com:19302"]"#,
-        about: r#"STUN servers used for screen sharing. They tell each browser its
-public address so browsers can connect to each other directly; no
-video passes through them. The default is a free public server run by
-Google (browsers in a room will contact it). Use [] for none, which
-only works when everyone is on the same local network."#,
+        default: "[]",
+        about: r#"Extra STUN servers for screen sharing and voice chat, used besides
+the built-in one (see stun.enabled), e.g.
+["stun:stun.l.google.com:19302"] for a free public server run by Google
+(browsers in a room would then contact it)."#,
+    },
+    Setting {
+        section: "stun",
+        key: "enabled",
+        default: "true",
+        about: r#"Run the built-in STUN server. It tells each browser its public
+address, so browsers can connect to each other directly for screen
+sharing and voice chat; no video or sound passes through it. Browsers
+reach it at the same host name as the website, on the port of
+stun.bind. It uses UDP, which reverse proxies don't pass on: that port
+must be reachable directly (open it in your firewall or router).
+Without any STUN server, direct connections only work when everyone is
+on the same local network."#,
+    },
+    Setting {
+        section: "stun",
+        key: "bind",
+        default: r#""0.0.0.0:3478""#,
+        about: r#"UDP address and port for the built-in STUN server. 3478 is the
+standard STUN port."#,
     },
     Setting {
         section: "log",
@@ -247,6 +266,7 @@ pub struct Config {
     pub uploads: UploadsConfig,
     pub storage: StorageConfig,
     pub webrtc: WebrtcConfig,
+    pub stun: StunConfig,
     pub log: LogConfig,
 }
 
@@ -254,6 +274,13 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct WebrtcConfig {
     pub stun_servers: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StunConfig {
+    pub enabled: bool,
+    pub bind: SocketAddr,
 }
 
 #[derive(Debug, Deserialize)]
@@ -648,7 +675,7 @@ mod tests {
                 "server.bnid",
                 "server.bind.…",
                 "srever.bind",
-                "bind (did you mean server.bind?)"
+                "bind (did you mean server.bind or stun.bind?)"
             ]
         );
     }

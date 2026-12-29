@@ -107,6 +107,9 @@ pub struct ClientSettings<'a> {
     pub max_upload_bytes: u64,
     /// STUN servers that help browsers find a direct route to each other.
     pub stun_servers: &'a [String],
+    /// Port of the built-in STUN server, if it runs. Browsers reach it at
+    /// the website's host name, which only they know for sure.
+    pub stun_port: Option<u16>,
 }
 
 /// Messages the server sends to browsers.
@@ -126,6 +129,7 @@ enum ServerMsg<'a> {
         max_message_chars: usize,
         max_upload_bytes: u64,
         stun_servers: &'a [String],
+        stun_port: Option<u16>,
     },
     Joined {
         member: &'a MemberInfo,
@@ -331,6 +335,7 @@ impl Rooms {
             max_message_chars: self.max_message_chars,
             max_upload_bytes: settings.max_upload_bytes,
             stun_servers: settings.stun_servers,
+            stun_port: settings.stun_port,
         };
         room.members[&me.id].send(me.id, encode(&welcome));
 
@@ -566,6 +571,7 @@ async fn handle_socket(
     let settings = ClientSettings {
         max_upload_bytes: state.max_upload_bytes,
         stun_servers: &state.stun_servers,
+        stun_port: state.stun_port,
     };
     let me = state.rooms.join(&room, name, tx, &settings, ip);
 

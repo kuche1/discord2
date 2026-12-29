@@ -92,7 +92,10 @@ function handle(msg) {
       members.clear();
       for (const m of msg.members) members.set(m.id, m);
       renderMembers();
-      screenOnWelcome(msg.stun_servers);
+      // The built-in STUN server is at the same host name as this page.
+      screenOnWelcome(
+        msg.stun_port ? [`stun:${location.hostname}:${msg.stun_port}`, ...msg.stun_servers] : msg.stun_servers
+      );
       voiceOnWelcome();
       loadingOlder = false;
       if (oldestMessageId === null) {
