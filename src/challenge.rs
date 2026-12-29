@@ -24,13 +24,24 @@
 //! flood of messages either. It fades like the rest.
 //!
 //! Challenges are signed rather than stored: one carries its difficulty
-//! and its expiry time, and the signature proves we made it. Answered ones
-//! are remembered until they expire, so each counts once.
+//! and its expiry time, and the signature proves we made it, for the
+//! client (see `spam::client_key`) it was given to. Answered ones are
+//! remembered until they expire, so each counts once.
+//!
+//! Against floods of answers, which cost us a check each: answers and
+//! challenges are limited per client, a client sending wrong answers
+//! (which browsers never do) is shut out for a while, at most
+//! `CONCURRENT_CHECKS` run at once, and at most `MAX_WAITING` wait for
+//! their turn: past that, answers are turned away as busy, to be sent
+//! again shortly.
 
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -40,7 +51,7 @@ use sha1::Sha1;
 use tokio::sync::Semaphore;
 
 use crate::{
-    spam::RateLimiter,
+    spam::{RateLimiter, client_key},
     turn::{hex, random_bytes, unix_secs},
 };
 
@@ -55,6 +66,15 @@ const CONCURRENT_CHECKS: usize = 2;
 /// Most answers one client (IP address) may send per minute, right or
 /// wrong. A fast 8 core computer solves about 100-200 a minute.
 const ANSWERS_PER_MINUTE: u32 = 300;
+/// Most challenges one client may get per minute.
+const CHALLENGES_PER_MINUTE: u32 = 300;
+/// Wrong answers after which a client may not answer for `SHUT_OUT`.
+const WRONG_ANSWERS: u32 = 3;
+const SHUT_OUT: Duration = Duration::from_secs(600);
+/// Most answers waiting for a check (beyond those being checked).
+const MAX_WAITING: usize = 32;
+/// Why an answer was turned away when too many wait (sent again later).
+pub const BUSY: &str = "busy, try again shortly";
 /// How long an unlocked download link works.
 const TICKET_SECS: u64 = 3600;
 /// Pools are swept of empty ones when there are this many.
@@ -100,7 +120,12 @@ pub struct Challenges {
     used: Mutex<HashMap<String, u64>>,
     pools: Mutex<HashMap<String, Pool>>,
     checking: Semaphore,
+    /// Answers being checked or waiting for it.
+    in_line: AtomicUsize,
     answers: RateLimiter,
+    issued: RateLimiter,
+    /// Clients' wrong answers: how many, since when.
+    wrong: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 
 struct Pool {
@@ -153,7 +178,10 @@ impl Challenges {
             used: Mutex::default(),
             pools: Mutex::default(),
             checking: Semaphore::new(CONCURRENT_CHECKS),
+            in_line: AtomicUsize::new(0),
             answers: RateLimiter::new(ANSWERS_PER_MINUTE, 60),
+            issued: RateLimiter::new(CHALLENGES_PER_MINUTE, 60),
+            wrong: Mutex::default(),
         }
     }
 
@@ -169,17 +197,20 @@ impl Challenges {
         self.max_cost
     }
 
-    /// A puzzle to solve for quota.
-    pub fn issue(&self) -> Challenge {
+    /// A puzzle for `ip` to solve for quota.
+    pub fn issue(&self, ip: IpAddr) -> Result<Challenge, &'static str> {
+        if self.issued.check(ip, Instant::now()).is_err() {
+            return Err("too many challenges, try again in a minute");
+        }
         let memory_kib = self.settings.memory_kib;
         let expires = unix_secs() + LIFETIME_SECS;
         let random = hex(&random_bytes::<16>());
         let body = format!("{PUZZLE_ATTEMPTS}.{memory_kib}.{expires}.{random}");
-        Challenge {
-            challenge: format!("{body}.{}", hex(&self.sign(body.as_bytes()))),
+        Ok(Challenge {
+            challenge: format!("{body}.{}", hex(&self.sign(&challenge_message(&body, ip)))),
             attempts: PUZZLE_ATTEMPTS,
             memory_kib,
-        }
+        })
     }
 
     /// Checks a solved puzzle from `ip` and adds its quota to `pool`, up
@@ -200,7 +231,10 @@ impl Challenges {
         if self.answers.check(ip, Instant::now()).is_err() {
             return Err("too many answers, try again in a minute");
         }
-        let parsed = self.parse(challenge).ok_or("invalid challenge")?;
+        if self.shut_out(ip) {
+            return Err("too many wrong answers, try again in 10 minutes");
+        }
+        let parsed = self.parse(challenge, ip).ok_or("invalid challenge")?;
         if parsed.expires < unix_secs() {
             return Err("the challenge expired");
         }
@@ -209,6 +243,7 @@ impl Challenges {
         }
 
         let solved = {
+            let _in_line = InLine::join(&self.in_line).ok_or(BUSY)?;
             let _permit = self.checking.acquire().await.map_err(|_| "shutting down")?;
             let (challenge, memory_kib) = (challenge.to_owned(), parsed.memory_kib);
             let target = pow::target(parsed.attempts);
@@ -220,6 +255,7 @@ impl Challenges {
             .unwrap_or(false)
         };
         if !solved {
+            self.count_wrong(ip);
             return Err("wrong answer");
         }
 
@@ -307,6 +343,27 @@ impl Challenges {
         }
     }
 
+    /// Whether `ip` sent too many wrong answers lately.
+    fn shut_out(&self, ip: IpAddr) -> bool {
+        let wrong = self.wrong.lock().unwrap();
+        wrong
+            .get(&client_key(ip))
+            .is_some_and(|&(count, since)| count >= WRONG_ANSWERS && since.elapsed() < SHUT_OUT)
+    }
+
+    fn count_wrong(&self, ip: IpAddr) {
+        let mut wrong = self.wrong.lock().unwrap();
+        let now = Instant::now();
+        if wrong.len() >= SWEEP_AT {
+            wrong.retain(|_, &mut (_, since)| now.duration_since(since) < SHUT_OUT);
+        }
+        let entry = wrong.entry(client_key(ip)).or_insert((0, now));
+        if now.duration_since(entry.1) >= SHUT_OUT {
+            *entry = (0, now); // a new count, from the next wrong answer
+        }
+        entry.0 += 1;
+    }
+
     /// Adds `quota` to a pool: up to `max_quota`, then into `extra` up to
     /// `extra_room` (without taking away any it already has).
     fn add(&self, pool: &mut Pool, quota: f64, extra_room: f64) {
@@ -354,12 +411,13 @@ impl Challenges {
         Ok(())
     }
 
-    fn parse<'a>(&self, challenge: &'a str) -> Option<Parsed<'a>> {
+    /// A challenge's parts, if we gave it to `ip`.
+    fn parse<'a>(&self, challenge: &'a str, ip: IpAddr) -> Option<Parsed<'a>> {
         let (body, signature) = challenge.rsplit_once('.')?;
         // The whole signature: a shortened one would be easy to guess.
         let signature = unhex(signature).filter(|s| s.len() == 16)?;
         let mut mac = self.mac();
-        mac.update(body.as_bytes());
+        mac.update(&challenge_message(body, ip));
         mac.verify_truncated_left(&signature).ok()?;
         let parts: Vec<&str> = body.split('.').collect();
         let [attempts, memory_kib, expires, random] = parts[..] else {
@@ -385,7 +443,29 @@ impl Challenges {
 }
 
 fn ticket_message(file: &str, until: u64, ip: IpAddr) -> Vec<u8> {
-    format!("ticket.{file}.{until}.{ip}").into_bytes()
+    format!("ticket.{file}.{until}.{}", client_key(ip)).into_bytes()
+}
+
+fn challenge_message(body: &str, ip: IpAddr) -> Vec<u8> {
+    format!("challenge.{body}.{}", client_key(ip)).into_bytes()
+}
+
+/// A place among the answers being checked or waiting for it, given up
+/// when dropped (also when the request is abandoned).
+struct InLine<'a>(&'a AtomicUsize);
+
+impl<'a> InLine<'a> {
+    fn join(count: &'a AtomicUsize) -> Option<InLine<'a>> {
+        let before = count.fetch_add(1, Ordering::SeqCst);
+        let line = InLine(count);
+        (before < CONCURRENT_CHECKS + MAX_WAITING).then_some(line)
+    }
+}
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Pool ids are made up by browsers: 32 hex digits.
@@ -446,7 +526,7 @@ mod tests {
     }
 
     async fn deposit(challenges: &Arc<Challenges>, saving_for: u64) -> Balance {
-        let c = challenges.issue();
+        let c = challenges.issue(IP).unwrap();
         let nonce = solve(&c);
         challenges
             .deposit(POOL, &c.challenge, nonce, saving_for, IP)
@@ -498,7 +578,7 @@ mod tests {
     #[tokio::test]
     async fn each_puzzle_counts_once_and_must_be_ours() {
         let challenges = challenges(100_000);
-        let c = challenges.issue();
+        let c = challenges.issue(IP).unwrap();
         let nonce = solve(&c);
         assert!(
             challenges
@@ -511,7 +591,7 @@ mod tests {
             Err("the challenge was already used")
         );
 
-        let c = challenges.issue();
+        let c = challenges.issue(IP).unwrap();
         let nonce = solve(&c);
         let wrong = (nonce + 1..)
             .find(|&n| {
@@ -540,7 +620,7 @@ mod tests {
             Err("invalid challenge")
         );
         // A challenge from another server (another secret).
-        let other = self::challenges(1000).issue();
+        let other = self::challenges(1000).issue(IP).unwrap();
         let nonce = solve(&other);
         assert_eq!(
             challenges
@@ -624,11 +704,10 @@ mod tests {
     #[tokio::test]
     async fn answers_per_client_are_limited() {
         let challenges = challenges(u64::MAX);
-        // Wrong answers count too (and are quick to make).
+        // Anything counts, even what is quick to turn away.
         let mut refused = false;
         for _ in 0..ANSWERS_PER_MINUTE + 50 {
-            let c = challenges.issue();
-            if challenges.deposit(POOL, &c.challenge, 0, 0, IP).await
+            if challenges.deposit(POOL, "x", 0, 0, IP).await
                 == Err("too many answers, try again in a minute")
             {
                 refused = true;
@@ -636,5 +715,90 @@ mod tests {
             }
         }
         assert!(refused);
+        // And getting challenges.
+        let mut refused = false;
+        for _ in 0..CHALLENGES_PER_MINUTE + 50 {
+            if challenges.issue(IP).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused);
+    }
+
+    #[tokio::test]
+    async fn wrong_answers_shut_a_client_out() {
+        let challenges = challenges(100_000);
+        let wrong = |c: &Challenge| {
+            let target = pow::target(c.attempts);
+            let mut solver = pow::Solver::new(c.memory_kib).unwrap();
+            (0..)
+                .find(|&n| !solver.attempt(c.challenge.as_bytes(), n, target))
+                .unwrap()
+        };
+        for _ in 0..WRONG_ANSWERS {
+            let c = challenges.issue(IP).unwrap();
+            let nonce = wrong(&c);
+            assert_eq!(
+                challenges.deposit(POOL, &c.challenge, nonce, 0, IP).await,
+                Err("wrong answer")
+            );
+        }
+        // Even a right answer is turned away now, before it is checked.
+        let c = challenges.issue(IP).unwrap();
+        let nonce = solve(&c);
+        assert_eq!(
+            challenges.deposit(POOL, &c.challenge, nonce, 0, IP).await,
+            Err("too many wrong answers, try again in 10 minutes")
+        );
+        // The rest of its IPv6 block is shut out with it.
+        let v6 = |s: &str| s.parse::<IpAddr>().unwrap();
+        for _ in 0..WRONG_ANSWERS {
+            let c = challenges.issue(v6("2001:db8::1")).unwrap();
+            let nonce = wrong(&c);
+            let _ = challenges
+                .deposit(POOL, &c.challenge, nonce, 0, v6("2001:db8::1"))
+                .await;
+        }
+        let c = challenges.issue(v6("2001:db8::2")).unwrap();
+        let nonce = solve(&c);
+        assert!(
+            challenges
+                .deposit(POOL, &c.challenge, nonce, 0, v6("2001:db8::2"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn challenges_work_only_for_whoever_got_them() {
+        let challenges = challenges(100_000);
+        let c = challenges.issue(IP).unwrap();
+        let nonce = solve(&c);
+        let other: IpAddr = "10.0.0.2".parse().unwrap();
+        assert_eq!(
+            challenges
+                .deposit(POOL, &c.challenge, nonce, 0, other)
+                .await,
+            Err("invalid challenge")
+        );
+        assert!(
+            challenges
+                .deposit(POOL, &c.challenge, nonce, 0, IP)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn answers_past_the_waiting_line_are_turned_away() {
+        let count = AtomicUsize::new(0);
+        let places: Vec<_> = (0..CONCURRENT_CHECKS + MAX_WAITING)
+            .map(|_| InLine::join(&count).unwrap())
+            .collect();
+        assert!(InLine::join(&count).is_none());
+        drop(places);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(InLine::join(&count).is_some());
     }
 }

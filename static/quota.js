@@ -77,7 +77,11 @@ async function depositPuzzle(signal, urgent, onProgress, forCost = 0) {
   earning++;
   renderQuota();
   try {
-    const response = await fetch("/api/quota/challenge", { method: "POST", signal });
+    // Too many challenges at once (e.g. many tabs): wait a little.
+    let response;
+    while ((response = await fetch("/api/quota/challenge", { method: "POST", signal })).status === 429) {
+      await sleepFor(5000 + Math.random() * 5000, signal);
+    }
     if (!response.ok) throw new Error((await response.text()) || `error ${response.status}`);
     const challenge = await response.json();
     const progress = (p) => {
@@ -86,12 +90,16 @@ async function depositPuzzle(signal, urgent, onProgress, forCost = 0) {
       onProgress?.(p);
     };
     const nonce = await solveChallenge(challenge, progress, signal, urgent);
-    const deposit = await fetch("/api/quota/deposit", {
+    const send = () => fetch("/api/quota/deposit", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pool: POOL_ID, challenge: challenge.challenge, nonce, saving_for: forCost }),
       signal,
     });
+    // The server is busy checking answers: it wasn't checked, so send it
+    // again in a moment.
+    let deposit;
+    while ((deposit = await send()).status === 503) await sleepFor(1000 + Math.random() * 2000, signal);
     if (!deposit.ok) throw new Error((await deposit.text()) || `error ${deposit.status}`);
     ({ quota, extra } = await deposit.json());
     return challenge.attempts;
@@ -100,6 +108,15 @@ async function depositPuzzle(signal, urgent, onProgress, forCost = 0) {
     earningPercent = 0;
     renderQuota();
   }
+}
+
+/** Waits `ms`, or until `signal` aborts (then throws AbortError). */
+function sleepFor(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+  });
 }
 
 /**

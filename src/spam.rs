@@ -1,6 +1,9 @@
 //! Limits how often each client (IP address) may do something, such as
 //! sending a chat message.
 //!
+//! An IPv6 client usually has a whole /64 block of addresses to pick from,
+//! so a block counts as one client (see `client_key`).
+//!
 //! A token bucket per client: it holds up to `messages` tokens, refills at
 //! `messages` per `seconds`, and each message takes one. So a client can
 //! send a burst of `messages` at once, and then one every
@@ -8,7 +11,7 @@
 
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -16,6 +19,18 @@ use std::{
 /// Clients whose bucket is full again are forgotten once there are this
 /// many, so the table doesn't grow forever.
 const PRUNE_AT: usize = 4096;
+
+/// Who a client is, for limits: its IPv4 address, or the /64 block of its
+/// IPv6 address (one home or phone usually gets a whole block).
+pub fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !(u64::MAX as u128))),
+        },
+    }
+}
 
 pub struct RateLimiter {
     /// None: no limit.
@@ -57,7 +72,7 @@ impl RateLimiter {
         if clients.len() >= PRUNE_AT {
             clients.retain(|_, b| b.tokens(limit, now) < limit.capacity);
         }
-        let bucket = clients.entry(ip).or_insert(Bucket {
+        let bucket = clients.entry(client_key(ip)).or_insert(Bucket {
             tokens: limit.capacity,
             updated: now,
         });
@@ -109,6 +124,21 @@ mod tests {
             assert!(limiter.check(ip, later).is_ok());
         }
         assert!(limiter.check(ip, later).is_err());
+    }
+
+    #[test]
+    fn an_ipv6_block_is_one_client() {
+        let limiter = RateLimiter::new(1, 60);
+        let t = Instant::now();
+        assert!(limiter.check("2001:db8::1".parse().unwrap(), t).is_ok());
+        assert!(
+            limiter
+                .check("2001:db8::ffff:2".parse().unwrap(), t)
+                .is_err()
+        );
+        assert!(limiter.check("2001:db8:0:1::1".parse().unwrap(), t).is_ok());
+        assert!(limiter.check("::ffff:10.0.0.1".parse().unwrap(), t).is_ok());
+        assert!(limiter.check("10.0.0.1".parse().unwrap(), t).is_err());
     }
 
     #[test]

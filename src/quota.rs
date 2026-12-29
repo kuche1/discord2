@@ -11,12 +11,25 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::{AppState, challenge::is_valid_pool_id, throttle::ClientIp};
+use crate::{
+    AppState,
+    challenge::{BUSY, is_valid_pool_id},
+    throttle::ClientIp,
+};
 
 /// `POST /api/quota/challenge`: a puzzle to solve for quota, or null if
 /// quota isn't used.
-pub async fn challenge(State(state): State<Arc<AppState>>) -> Response {
-    Json(state.challenges.as_ref().map(|c| c.issue())).into_response()
+pub async fn challenge(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+) -> Response {
+    let Some(challenges) = &state.challenges else {
+        return Json(()).into_response();
+    };
+    match challenges.issue(ip) {
+        Ok(challenge) => Json(challenge).into_response(),
+        Err(reason) => (StatusCode::TOO_MANY_REQUESTS, reason).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -55,6 +68,8 @@ pub async fn deposit(
         .await
     {
         Ok(balance) => Json(balance).into_response(),
+        // Turned away unchecked: the browser sends it again shortly.
+        Err(BUSY) => (StatusCode::SERVICE_UNAVAILABLE, BUSY).into_response(),
         Err(reason) => (StatusCode::FORBIDDEN, reason).into_response(),
     }
 }
