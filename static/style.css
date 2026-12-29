@@ -176,6 +176,19 @@ aside h2 {
 #members { list-style: none; margin: 0; padding: 0; }
 #members li { padding: 4px 0 4px 8px; border-left: 3px solid transparent; }
 #members li.speaking { border-left-color: #23a55a; color: #23a55a; }
+#members li.adjustable { cursor: pointer; }
+#members li.adjustable:hover { background: rgba(255, 255, 255, 0.04); }
+#members .volume {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px 2px 0;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: default;
+}
+#members .volume input { flex: 1; min-width: 0; accent-color: var(--accent); }
+#members .volume span { width: 3.5em; text-align: right; }
 
 button.danger { background: #da373c; }
 button:disabled { opacity: 0.5; cursor: not-allowed; filter: none; }

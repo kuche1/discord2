@@ -547,6 +547,14 @@ function renderMembers() {
       const notes = [];
       if (m.voice?.active) notes.push(m.voice.muted ? "In voice chat (muted)" : "In voice chat");
       if (m.sharing) notes.push("Sharing their screen");
+      if (canSetVolume(m)) {
+        const volume = Math.round(volumeOf(m.id) * 100);
+        notes.push("Click to change their volume");
+        li.classList.add("adjustable");
+        li.onclick = () => toggleVolumeControl(m.id);
+        if (volumeOpenFor === m.id) li.append(volumeControl(m.id));
+        else if (volume !== 100) li.textContent += ` ${volume}%`;
+      }
       li.title = notes.join(", ");
       if (speaking.has(m.id)) li.classList.add("speaking");
       return li;

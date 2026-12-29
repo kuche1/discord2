@@ -17,7 +17,7 @@ const canUseVoice = !!(navigator.mediaDevices && navigator.mediaDevices.getUserM
 
 let micStream = null;   // my microphone, while I am in voice
 let micMuted = false;
-const voicePeers = new Map(); // member id -> { pc, audio, meter }
+const voicePeers = new Map(); // member id -> { pc, audio, meter, sound }
 let audioContext = null;
 let myMeter = null;
 const speaking = new Set(); // member ids currently speaking
@@ -62,6 +62,7 @@ async function joinVoice() {
   }
   // Created on a click, so the browser lets it play sound.
   audioContext ??= new AudioContext();
+  audioContext.resume().catch(() => {});
   myMeter = newMeter(micStream);
   micMuted = false;
   announceVoice();
@@ -113,7 +114,7 @@ function connectToVoiceMembers() {
 function newVoicePeer(id, relay = false) {
   const pc = new RTCPeerConnection(rtcConfig(relay));
   if (relay) watchRelayed(pc);
-  const peer = { pc, audio: null, meter: null, relay };
+  const peer = { pc, audio: null, meter: null, sound: null, relay };
   voicePeers.set(id, peer);
 
   for (const track of micStream.getTracks()) pc.addTrack(track, micStream);
@@ -123,12 +124,18 @@ function newVoicePeer(id, relay = false) {
   pc.ontrack = (e) => {
     const stream = e.streams[0];
     if (!peer.audio) {
+      // Muted: the sound is played through `peer.sound` (for its volume),
+      // but Chrome only hands a call's audio to it while it is also
+      // attached to an element.
       peer.audio = document.createElement("audio");
       peer.audio.autoplay = true;
+      peer.audio.muted = true;
       voiceAudioEl.append(peer.audio);
     }
     peer.audio.srcObject = stream;
     peer.audio.play().catch(() => {});
+    peer.sound?.stop();
+    peer.sound = newSound(stream, id);
     peer.meter?.stop();
     peer.meter = newMeter(stream, id);
   };
@@ -158,6 +165,7 @@ function closeVoicePeer(id) {
   if (!peer) return;
   peer.pc.close();
   peer.meter?.stop();
+  peer.sound?.stop();
   peer.audio?.remove();
   voicePeers.delete(id);
   setSpeaking(id, false);
@@ -197,6 +205,82 @@ async function handleVoiceSignal(from, data) {
       callVoice(from, true);
     }
   }
+}
+
+// --------------------------------------------------------------- volume
+//
+// Each person's volume is only for what I hear, remembered per name (member
+// ids change on every reconnect). Up to 200%, for quiet microphones.
+
+const VOLUMES_KEY = "voice-volumes";
+const volumes = (() => {
+  try { return JSON.parse(localStorage.getItem(VOLUMES_KEY)) ?? {}; } catch { return {}; }
+})();
+let volumeOpenFor = null; // member id whose volume slider is shown
+
+function volumeOf(id) {
+  return volumes[members.get(id)?.name] ?? 1;
+}
+
+function setVolume(id, volume) {
+  const name = members.get(id)?.name;
+  if (name === undefined) return;
+  if (volume === 1) delete volumes[name];
+  else volumes[name] = volume;
+  localStorage.setItem(VOLUMES_KEY, JSON.stringify(volumes));
+  voicePeers.get(id)?.sound?.setVolume(volume);
+}
+
+/** Plays a stream at member `id`'s volume. */
+function newSound(stream, id) {
+  const source = audioContext.createMediaStreamSource(stream);
+  const gain = audioContext.createGain();
+  gain.gain.value = volumeOf(id);
+  source.connect(gain).connect(audioContext.destination);
+  return {
+    setVolume(volume) { gain.gain.value = volume; },
+    stop() {
+      source.disconnect();
+      gain.disconnect();
+    },
+  };
+}
+
+/** Whether I can change member `id`'s volume: both of us are in voice. */
+function canSetVolume(m) {
+  return !!micStream && m.id !== myId && !!m.voice?.active;
+}
+
+function toggleVolumeControl(id) {
+  volumeOpenFor = volumeOpenFor === id ? null : id;
+  renderMembers();
+}
+
+/** The slider shown under member `id` in the member list. */
+function volumeControl(id) {
+  const row = document.createElement("div");
+  row.className = "volume";
+  row.onclick = (e) => e.stopPropagation(); // not a click on the name
+  const slider = document.createElement("input");
+  slider.type = "range";
+  slider.min = 0;
+  slider.max = 200;
+  slider.step = 5;
+  slider.value = Math.round(volumeOf(id) * 100);
+  const label = document.createElement("span");
+  const show = () => { label.textContent = `${slider.value}%`; };
+  show();
+  slider.oninput = () => {
+    show();
+    setVolume(id, slider.value / 100);
+  };
+  slider.ondblclick = () => { // back to normal
+    slider.value = 100;
+    slider.oninput();
+  };
+  slider.title = "Double-click for 100%";
+  row.append(slider, label);
+  return row;
 }
 
 // ------------------------------------------------------------- speaking
