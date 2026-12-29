@@ -13,7 +13,7 @@ let ws = null;
 let myId = null;
 let myToken = null;        // secret for uploads, given by the server on join
 let maxUploadBytes = 0;
-const members = new Map(); // id -> { id, name }
+const members = new Map(); // id -> { id, name, sharing }
 
 $("room-title").textContent = "#" + room;
 document.title = "#" + room + " · discord2";
@@ -64,6 +64,7 @@ function connect() {
     setStatus("Disconnected, reconnecting…");
     members.clear();
     renderMembers();
+    screenOnDisconnect();
     reconnectTimer = setTimeout(connect, 2000);
   };
 }
@@ -85,10 +86,11 @@ function handle(msg) {
       members.clear();
       for (const m of msg.members) members.set(m.id, m);
       renderMembers();
+      screenOnWelcome(msg.stun_servers);
       addSystemLine(`You joined as ${msg.you.name}`);
       break;
     case "joined":
-      members.set(msg.member.id, msg.member);
+      members.set(msg.member.id, { ...msg.member, sharing: false });
       renderMembers();
       addSystemLine(`${msg.member.name} joined`);
       break;
@@ -96,9 +98,24 @@ function handle(msg) {
       const m = members.get(msg.id);
       members.delete(msg.id);
       renderMembers();
+      screenOnLeft(msg.id);
       if (m) addSystemLine(`${m.name} left`);
       break;
     }
+    case "sharing": {
+      const m = members.get(msg.id);
+      if (!m) break;
+      m.sharing = msg.active;
+      renderMembers();
+      screenOnSharing(msg.id, msg.active);
+      if (msg.id !== myId) {
+        addSystemLine(`${m.name} ${msg.active ? "started" : "stopped"} sharing their screen`);
+      }
+      break;
+    }
+    case "signal":
+      screenOnSignal(msg.from, msg.data);
+      break;
     case "chat":
       addChatLine(msg);
       break;
@@ -216,7 +233,8 @@ function renderMembers() {
   membersEl.replaceChildren(
     ...[...members.values()].map((m) => {
       const li = document.createElement("li");
-      li.textContent = m.name + (m.id === myId ? " (you)" : "");
+      li.textContent = m.name + (m.id === myId ? " (you)" : "") + (m.sharing ? " 🖥" : "");
+      if (m.sharing) li.title = "Sharing their screen";
       return li;
     })
   );

@@ -26,6 +26,8 @@ pub struct AppState {
     pub upload_dir: PathBuf,
     /// Largest file a user may upload, in bytes.
     pub max_upload_bytes: u64,
+    /// STUN servers for screen sharing, passed on to browsers.
+    pub stun_servers: Vec<String>,
 }
 
 const USAGE: &str = "\
@@ -96,6 +98,7 @@ async fn main() -> ExitCode {
         rooms: room::Rooms::default(),
         upload_dir,
         max_upload_bytes: max_upload_mb * 1024 * 1024,
+        stun_servers: config.webrtc.stun_servers.clone(),
     });
     // The multipart body is a little larger than the file itself.
     let upload_body_limit = (state.max_upload_bytes + 64 * 1024) as usize;

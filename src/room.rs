@@ -1,8 +1,14 @@
-//! Rooms, members and the WebSocket chat protocol.
+//! Rooms, members and the WebSocket protocol (chat, presence, screen share
+//! signaling).
 //!
 //! Every connected browser holds one WebSocket. Each member has a small
 //! outgoing queue; the server pushes JSON messages into it and the
 //! connection task writes them to the socket.
+//!
+//! Screen sharing uses WebRTC: video flows directly between browsers. The
+//! server only tracks who is sharing and relays the connection setup
+//! messages ("signals") between two members of the same room, without
+//! looking inside them.
 
 use std::{
     collections::HashMap,
@@ -30,7 +36,8 @@ pub type MemberId = u64;
 
 const MAX_NAME_CHARS: usize = 32;
 const MAX_CHAT_CHARS: usize = 2000;
-const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024;
+/// Large enough for WebRTC session descriptions, which can be several KiB.
+const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
 /// Messages queued for one member before we start dropping them for that
 /// member (protects the server from a client that stops reading).
 const OUTGOING_QUEUE: usize = 256;
@@ -51,6 +58,8 @@ struct Member {
     /// Secret given only to this member; proves who they are on HTTP
     /// requests such as file uploads.
     token: String,
+    /// Whether this member is currently sharing their screen.
+    sharing: bool,
     tx: mpsc::Sender<Utf8Bytes>,
 }
 
@@ -58,6 +67,21 @@ struct Member {
 pub struct MemberInfo {
     pub id: MemberId,
     pub name: String,
+}
+
+/// A member as listed in the welcome message.
+#[derive(Serialize)]
+struct MemberState {
+    id: MemberId,
+    name: String,
+    sharing: bool,
+}
+
+/// Settings the browser needs, sent in the welcome message.
+pub struct ClientSettings<'a> {
+    pub max_upload_bytes: u64,
+    /// STUN servers that help browsers find a direct route to each other.
+    pub stun_servers: &'a [String],
 }
 
 /// Messages the server sends to browsers.
@@ -69,8 +93,9 @@ enum ServerMsg<'a> {
         you: &'a MemberInfo,
         /// Secret for HTTP requests on this member's behalf (e.g. uploads).
         token: &'a str,
-        members: Vec<MemberInfo>,
+        members: Vec<MemberState>,
         max_upload_bytes: u64,
+        stun_servers: &'a [String],
     },
     Joined {
         member: &'a MemberInfo,
@@ -89,6 +114,16 @@ enum ServerMsg<'a> {
         file: &'a FileInfo,
         ts: u64,
     },
+    /// A member started or stopped sharing their screen.
+    Sharing {
+        id: MemberId,
+        active: bool,
+    },
+    /// A WebRTC setup message from another member, passed on unchanged.
+    Signal {
+        from: MemberId,
+        data: &'a serde_json::Value,
+    },
     Error {
         message: &'a str,
     },
@@ -98,7 +133,18 @@ enum ServerMsg<'a> {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClientMsg {
-    Chat { text: String },
+    Chat {
+        text: String,
+    },
+    /// I started or stopped sharing my screen.
+    Sharing {
+        active: bool,
+    },
+    /// Pass `data` on to member `to` in the same room.
+    Signal {
+        to: MemberId,
+        data: serde_json::Value,
+    },
 }
 
 fn encode(msg: &ServerMsg) -> Utf8Bytes {
@@ -134,7 +180,7 @@ impl Rooms {
         room_name: &str,
         name: String,
         tx: mpsc::Sender<Utf8Bytes>,
-        max_upload_bytes: u64,
+        settings: &ClientSettings,
     ) -> MemberInfo {
         let me = MemberInfo {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
@@ -149,16 +195,18 @@ impl Rooms {
         let member = Member {
             name: me.name.clone(),
             token: token.clone(),
+            sharing: false,
             tx,
         };
         room.members.insert(me.id, member);
 
-        let mut members: Vec<MemberInfo> = room
+        let mut members: Vec<MemberState> = room
             .members
             .iter()
-            .map(|(&id, m)| MemberInfo {
+            .map(|(&id, m)| MemberState {
                 id,
                 name: m.name.clone(),
+                sharing: m.sharing,
             })
             .collect();
         members.sort_by_key(|m| m.id);
@@ -166,7 +214,8 @@ impl Rooms {
             you: &me,
             token: &token,
             members,
-            max_upload_bytes,
+            max_upload_bytes: settings.max_upload_bytes,
+            stun_servers: settings.stun_servers,
         };
         room.members[&me.id].send(me.id, encode(&welcome));
 
@@ -220,11 +269,11 @@ impl Rooms {
     }
 
     fn handle_client_text(&self, room_name: &str, me: &MemberInfo, raw: &str) {
-        let rooms = self.rooms.lock().unwrap();
-        let Some(room) = rooms.get(room_name) else {
+        let mut rooms = self.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_name) else {
             return;
         };
-        let reply_error = |message: &str| {
+        let reply_error = |room: &Room, message: &str| {
             if let Some(m) = room.members.get(&me.id) {
                 m.send(me.id, encode(&ServerMsg::Error { message }));
             }
@@ -232,7 +281,7 @@ impl Rooms {
 
         let msg: ClientMsg = match serde_json::from_str(raw) {
             Ok(msg) => msg,
-            Err(_) => return reply_error("malformed message"),
+            Err(_) => return reply_error(room, "malformed message"),
         };
 
         match msg {
@@ -242,7 +291,7 @@ impl Rooms {
                     return;
                 }
                 if text.chars().count() > MAX_CHAT_CHARS {
-                    return reply_error("message too long");
+                    return reply_error(room, "message too long");
                 }
                 let chat = ServerMsg::Chat {
                     from: me,
@@ -250,6 +299,30 @@ impl Rooms {
                     ts: now_millis(),
                 };
                 room.broadcast(&chat, None);
+            }
+            ClientMsg::Sharing { active } => {
+                let Some(member) = room.members.get_mut(&me.id) else {
+                    return;
+                };
+                if member.sharing == active {
+                    return;
+                }
+                member.sharing = active;
+                tracing::info!(room = room_name, member = me.id, active, "screen sharing");
+                room.broadcast(&ServerMsg::Sharing { id: me.id, active }, None);
+            }
+            ClientMsg::Signal { to, data } => {
+                // Only to someone else in the same room; if they just left, drop it.
+                if to == me.id {
+                    return;
+                }
+                if let Some(target) = room.members.get(&to) {
+                    let msg = ServerMsg::Signal {
+                        from: me.id,
+                        data: &data,
+                    };
+                    target.send(to, encode(&msg));
+                }
             }
         }
     }
@@ -300,7 +373,11 @@ pub async fn ws_handler(
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, room: String, name: String) {
     let (tx, mut rx) = mpsc::channel(OUTGOING_QUEUE);
-    let me = state.rooms.join(&room, name, tx, state.max_upload_bytes);
+    let settings = ClientSettings {
+        max_upload_bytes: state.max_upload_bytes,
+        stun_servers: &state.stun_servers,
+    };
+    let me = state.rooms.join(&room, name, tx, &settings);
 
     loop {
         tokio::select! {

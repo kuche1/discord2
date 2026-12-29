@@ -8,3 +8,5 @@
 - speed limits (per client and server-wide) for all network traffic, implemented in our server
 - fix ugly startup message "listening on http://0.0.0.0:8080 (max upload 100 MiB)"
 - security: client solves hashes (proof of work) before joining/sending/uploading
+- implement our own STUN server
+- implement our own TURN server (fallback for screen sharing when direct connections fail)

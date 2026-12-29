@@ -11,12 +11,14 @@
     <a href="/" class="logo">discord2</a>
     <span id="room-title"></span>
     <span id="status"></span>
+    <button id="share-screen">Share screen</button>
     <button id="change-name" class="secondary">Change name</button>
     <button id="copy-link">Copy invite link</button>
   </header>
 
   <div class="layout">
     <main>
+      <section id="streams" hidden></section>
       <ol id="messages"></ol>
       <form id="composer">
         <button type="button" id="attach" title="Upload file(s)">+</button>
@@ -40,6 +42,7 @@
     </form>
   </dialog>
 
+  <script src="/static/screen.js"></script>
   <script src="/static/room.js"></script>
 </body>
 </html>

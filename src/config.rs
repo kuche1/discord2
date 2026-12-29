@@ -70,6 +70,16 @@ runs on the same machine)."#,
 Must be at least 1.",
     },
     Setting {
+        section: "webrtc",
+        key: "stun_servers",
+        default: r#"["stun:stun.l.google.com:19302"]"#,
+        about: r#"STUN servers used for screen sharing. They tell each browser its
+public address so browsers can connect to each other directly; no
+video passes through them. The default is a free public server run by
+Google (browsers in a room will contact it). Use [] for none, which
+only works when everyone is on the same local network."#,
+    },
+    Setting {
         section: "log",
         key: "level",
         default: r#""discord2=debug,tower_http=info""#,
@@ -128,7 +138,14 @@ fn defaults_file() -> String {
 pub struct Config {
     pub server: ServerConfig,
     pub uploads: UploadsConfig,
+    pub webrtc: WebrtcConfig,
     pub log: LogConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebrtcConfig {
+    pub stun_servers: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -351,6 +368,16 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
     if config.uploads.max_file_size_mb == 0 {
         return Err("uploads.max_file_size_mb must be at least 1".into());
     }
+    if let Some(bad) = config
+        .webrtc
+        .stun_servers
+        .iter()
+        .find(|url| !(url.starts_with("stun:") || url.starts_with("stuns:")))
+    {
+        return Err(format!(
+            "webrtc.stun_servers: {bad:?} must start with \"stun:\" or \"stuns:\""
+        ));
+    }
     if let Err(e) = tracing_subscriber::EnvFilter::try_new(&config.log.level) {
         return Err(format!(
             "log.level {:?} is not a valid filter: {e}",
@@ -384,7 +411,7 @@ mod tests {
     fn defaults_file_is_valid_and_matches_the_defaults() {
         let text = defaults_file();
         assert!(
-            !text.contains('['),
+            !text.lines().any(|line| line.starts_with('[')),
             "defaults file must not have [sections]:\n{text}"
         );
         assert!(
@@ -469,5 +496,8 @@ mod tests {
         assert!(check("uploads.max_file_size_mb = -5").contains("max_file_size_mb"));
         assert!(check("uploads.max_file_size_mb = \"big\"").contains("max_file_size_mb"));
         assert!(check("log.level = \"discord2=loud\"").contains("log.level"));
+        assert!(check("webrtc.stun_servers = [\"http://x\"]").contains("stun_servers"));
+        assert!(check("webrtc.stun_servers = \"stun:x\"").contains("stun_servers"));
+        resolve(&doc("webrtc.stun_servers = []")).unwrap();
     }
 }
