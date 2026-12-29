@@ -212,7 +212,7 @@ server per 4096. Between 64 and 262144.",
         key: "max_quota",
         default: "20000",
         about: "Most quota a browser can have saved up, so nobody can save up for a
-flood. Must be at least the cost of joining and of a message. A file
+flood. Must be at least the cost of joining, a message and a relay. A file
 costing more can still be sent and downloaded: for it, the browser
 saves up past the maximum, for that file only. Browsers solve about 250
 (Firefox) to 450 (Chrome) attempts a second per processor core, using
@@ -264,6 +264,22 @@ are fetched in many parts).",
         key: "download_cost_per_mb",
         default: "50",
         about: "See download_cost.",
+    },
+    Setting {
+        section: "challenge",
+        key: "relay_cost",
+        default: "200",
+        about: "Quota per TURN relay (voice or screen sharing when browsers can't
+connect directly: one per person connected to that way), plus
+relay_cost_per_mb for each MiB relayed. When a browser runs out of
+quota, its relay pauses until it has more.",
+    },
+    Setting {
+        section: "challenge",
+        key: "relay_cost_per_mb",
+        default: "20",
+        about: "See relay_cost. Lower than for files, which are kept: a relayed
+hour of screen sharing (about 900 MiB) costs about 18,000.",
     },
     Setting {
         section: "webrtc",
@@ -417,6 +433,8 @@ pub struct ChallengeConfig {
     pub upload_cost_per_mb: u64,
     pub download_cost: u64,
     pub download_cost_per_mb: u64,
+    pub relay_cost: u64,
+    pub relay_cost_per_mb: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -737,10 +755,14 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
     }
     // Files may cost more than the maximum (browsers save up past it for
     // them), but joining and messages can't.
-    let needed = challenge.join_cost.max(challenge.message_cost);
+    let needed = challenge
+        .join_cost
+        .max(challenge.message_cost)
+        .max(challenge.relay_cost + challenge.relay_cost_per_mb);
     if challenge.enabled && challenge.max_quota < needed {
         return Err(format!(
-            "challenge.max_quota ({}) must be at least challenge.join_cost and challenge.message_cost ({needed})",
+            "challenge.max_quota ({}) must be at least challenge.join_cost, challenge.message_cost \
+             and challenge.relay_cost + relay_cost_per_mb ({needed})",
             challenge.max_quota
         ));
     }

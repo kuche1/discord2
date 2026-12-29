@@ -112,6 +112,7 @@ function connectToVoiceMembers() {
 
 function newVoicePeer(id, relay = false) {
   const pc = new RTCPeerConnection(rtcConfig(relay));
+  if (relay) watchRelayed(pc);
   const peer = { pc, audio: null, meter: null, relay };
   voicePeers.set(id, peer);
 

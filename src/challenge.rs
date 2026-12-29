@@ -99,6 +99,8 @@ pub struct Costs {
     pub upload_per_mb: u64,
     pub download: u64,
     pub download_per_mb: u64,
+    pub relay: u64,
+    pub relay_per_mb: u64,
 }
 
 impl Costs {
@@ -518,6 +520,8 @@ mod tests {
                 upload_per_mb: 100,
                 download: 200,
                 download_per_mb: 50,
+                relay: 200,
+                relay_per_mb: 20,
             },
             max_quota,
             decay_percent_per_hour,

@@ -13,6 +13,9 @@
 //!   private network (unless the server itself is on a private network).
 //! - Relayed traffic counts against the client's and the server-wide speed
 //!   limits; over them, packets are dropped.
+//! - With quota on (see `challenge.rs`), a relay is paid for from the
+//!   member's pool when it is set up, and then per MiB relayed (both
+//!   ways). When the pool can't pay, the relay drops packets until it can.
 //!
 //! TURN messages arrive on the STUN port and are passed here by `stun.rs`.
 
@@ -30,6 +33,7 @@ use sha1::Sha1;
 use tokio::{net::UdpSocket, task::JoinHandle};
 
 use crate::{
+    challenge::Challenges,
     stun::{Builder, FAMILY_IPV4, Message, attr},
     throttle::{ClientLimits, Throttle},
 };
@@ -58,6 +62,10 @@ const PERMISSION_LIFETIME: Duration = Duration::from_secs(300);
 const CHANNEL_LIFETIME: Duration = Duration::from_secs(600);
 const CREDENTIAL_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 const NONCE_LIFETIME_SECS: u64 = 60 * 60;
+/// Relayed traffic is paid for per this many bytes.
+const MIB: u64 = 1024 * 1024;
+/// How long a relay whose pool couldn't pay waits before trying again.
+const UNPAID_PAUSE: Duration = Duration::from_secs(1);
 /// Credentials are given to everyone who joins a room; this many at once
 /// at most.
 const MAX_CREDENTIALS: usize = 10_000;
@@ -101,6 +109,8 @@ pub struct Turn {
     /// The STUN/TURN socket that browsers talk to.
     socket: Arc<UdpSocket>,
     throttle: Arc<Throttle>,
+    /// Charges relays to members' quota, if quota is on.
+    challenges: Option<Arc<Challenges>>,
     settings: Settings,
     /// Signs nonces, so they need not be stored.
     secret: [u8; 32],
@@ -114,6 +124,8 @@ struct Credential {
     key: [u8; 16],
     /// Where this member reaches the server, so where its relays are.
     relay_ip: Ipv4Addr,
+    /// The quota pool this member's relays are paid from.
+    pool: Option<String>,
     expires: Instant,
 }
 
@@ -130,6 +142,12 @@ struct Allocation {
     /// Channel number -> peer, for the compact ChannelData format.
     channels: HashMap<u16, (SocketAddr, Instant)>,
     limits: ClientLimits,
+    /// The quota pool it is paid from.
+    pool: Option<String>,
+    /// Bytes relayed since the last MiB paid for.
+    unpaid: u64,
+    /// The pool couldn't pay: packets are dropped until then.
+    paused_until: Option<Instant>,
     /// The Allocate request that created it, to answer a resent one.
     allocate_id: [u8; 12],
     allocate_response: Vec<u8>,
@@ -154,6 +172,7 @@ struct Auth {
     username: String,
     key: [u8; 16],
     relay_ip: Ipv4Addr,
+    pool: Option<String>,
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -173,10 +192,16 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 impl Turn {
-    pub fn new(socket: Arc<UdpSocket>, throttle: Arc<Throttle>, settings: Settings) -> Turn {
+    pub fn new(
+        socket: Arc<UdpSocket>,
+        throttle: Arc<Throttle>,
+        challenges: Option<Arc<Challenges>>,
+        settings: Settings,
+    ) -> Turn {
         Turn {
             socket,
             throttle,
+            challenges,
             settings,
             secret: random_bytes(),
             credentials: Mutex::default(),
@@ -187,8 +212,13 @@ impl Turn {
     // -------------------------------------------------------- credentials
 
     /// Credentials for a member who reached the website at `host` (the
-    /// Host header), or `None` if relays can't be offered to them.
-    pub async fn credentials_for(&self, host: Option<&str>) -> Option<Credentials> {
+    /// Host header) and pays from `pool`, or `None` if relays can't be
+    /// offered to them.
+    pub async fn credentials_for(
+        &self,
+        host: Option<&str>,
+        pool: Option<&str>,
+    ) -> Option<Credentials> {
         let relay_ip = match self.settings.public_ip {
             Some(ip) => ip,
             None => resolve_host(host?).await?,
@@ -210,6 +240,7 @@ impl Turn {
             Credential {
                 key,
                 relay_ip,
+                pool: pool.map(str::to_owned),
                 expires: Instant::now() + CREDENTIAL_LIFETIME,
             },
         );
@@ -266,17 +297,17 @@ impl Turn {
             credentials
                 .get(username)
                 .filter(|c| c.expires > Instant::now())
-                .map(|c| (c.key, c.relay_ip))
+                .map(|c| (c.key, c.relay_ip, c.pool.clone()))
         }
         .or_else(|| {
             let allocations = self.allocations.lock().unwrap();
             let a = allocations.get(&from).filter(|a| a.username == username)?;
             match a.relay_addr.ip() {
-                IpAddr::V4(ip) => Some((a.key, ip)),
+                IpAddr::V4(ip) => Some((a.key, ip, a.pool.clone())),
                 IpAddr::V6(_) => None,
             }
         });
-        let Some((key, relay_ip)) = found else {
+        let Some((key, relay_ip, pool)) = found else {
             return Err(self.error(msg, 401, "Unauthorized", None));
         };
         if !msg.check_integrity(&key) {
@@ -286,6 +317,7 @@ impl Turn {
             username: username.to_owned(),
             key,
             relay_ip,
+            pool,
         })
     }
 
@@ -376,9 +408,24 @@ impl Turn {
         if mine >= self.settings.max_allocations_per_client {
             return self.error(msg, 486, "Allocation Quota Reached", key);
         }
+        // Paid for when set up (and refunded if it can't be).
+        let paid = match (&self.challenges, &auth.pool) {
+            (None, _) => None,
+            (Some(_), None) => return self.error(msg, 401, "Unauthorized", key),
+            (Some(challenges), Some(pool)) => {
+                let cost = challenges.costs().relay;
+                if challenges.spend(pool, cost).is_err() {
+                    return self.error(msg, 486, "Not Enough Quota", key);
+                }
+                Some((challenges, pool, cost))
+            }
+        };
         let used: HashSet<u16> = allocations.values().map(|a| a.relay_addr.port()).collect();
         let Some(relay) = self.bind_relay(&used) else {
             tracing::warn!("turn: no free relay port");
+            if let Some((challenges, pool, cost)) = paid {
+                challenges.refund(pool, cost);
+            }
             return self.error(msg, 508, "Insufficient Capacity", key);
         };
         let port = relay.local_addr().map_or(0, |a| a.port());
@@ -405,6 +452,9 @@ impl Turn {
                 permissions: HashMap::new(),
                 channels: HashMap::new(),
                 limits: self.throttle.client_limits(from.ip()),
+                pool: auth.pool,
+                unpaid: 0,
+                paused_until: None,
                 allocate_id: msg.transaction_id,
                 allocate_response: reply.clone(),
                 task,
@@ -552,11 +602,13 @@ impl Turn {
         ) else {
             return;
         };
-        let allocations = self.allocations.lock().unwrap();
-        let Some(allocation) = allocations.get(&from) else {
+        let mut allocations = self.allocations.lock().unwrap();
+        let Some(allocation) = allocations.get_mut(&from) else {
             return;
         };
-        if allocation.permitted(peer.ip(), Instant::now())
+        let now = Instant::now();
+        if allocation.permitted(peer.ip(), now)
+            && self.pay_for(allocation, data.len(), now)
             && self.throttle.send_packet(None, data.len())
         {
             let _ = allocation.relay.try_send_to(data, peer);
@@ -574,8 +626,8 @@ impl Turn {
         let Some(data) = packet.get(4..4 + len) else {
             return;
         };
-        let allocations = self.allocations.lock().unwrap();
-        let Some(allocation) = allocations.get(&from) else {
+        let mut allocations = self.allocations.lock().unwrap();
+        let Some(allocation) = allocations.get_mut(&from) else {
             return;
         };
         if !self
@@ -590,6 +642,7 @@ impl Turn {
         };
         if expires > now
             && allocation.permitted(peer.ip(), now)
+            && self.pay_for(allocation, data.len(), now)
             && self.throttle.send_packet(None, data.len())
         {
             let _ = allocation.relay.try_send_to(data, peer);
@@ -601,13 +654,13 @@ impl Turn {
         if !self.throttle.receive_packet(None, data.len()) {
             return;
         }
-        let allocations = self.allocations.lock().unwrap();
-        let Some(allocation) = allocations.get(&client) else {
+        let mut allocations = self.allocations.lock().unwrap();
+        let Some(allocation) = allocations.get_mut(&client) else {
             return;
         };
         let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
         let now = Instant::now();
-        if !allocation.permitted(peer.ip(), now) {
+        if !allocation.permitted(peer.ip(), now) || !self.pay_for(allocation, data.len(), now) {
             return;
         }
         let channel = allocation
@@ -636,6 +689,32 @@ impl Turn {
         {
             let _ = self.socket.try_send_to(&out, client);
         }
+    }
+
+    /// Counts `bytes` relayed by `allocation`, paying for each MiB from its
+    /// pool. False: the pool couldn't pay, so the packet is dropped (and
+    /// the relay paused for a moment, then tried again).
+    fn pay_for(&self, allocation: &mut Allocation, bytes: usize, now: Instant) -> bool {
+        let (Some(challenges), Some(pool)) = (&self.challenges, &allocation.pool) else {
+            return true;
+        };
+        if allocation.paused_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        allocation.paused_until = None;
+        allocation.unpaid += bytes as u64;
+        while allocation.unpaid >= MIB {
+            if challenges
+                .spend(pool, challenges.costs().relay_per_mb)
+                .is_err()
+            {
+                allocation.unpaid -= bytes as u64;
+                allocation.paused_until = Some(now + UNPAID_PAUSE);
+                return false;
+            }
+            allocation.unpaid -= MIB;
+        }
+        true
     }
 
     /// Removes what has expired: relays, permissions, channels and

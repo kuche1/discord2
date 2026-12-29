@@ -702,15 +702,12 @@ pub async fn ws_handler(
             .into_response();
     };
     // TURN relays are at the address the browser reached us at.
-    let turn = match &state.turn {
-        Some(turn) => {
-            let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-            turn.credentials_for(host).await
-        }
-        None => None,
-    };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned);
     ws.max_message_size(state.rooms.max_ws_message_bytes())
-        .on_upgrade(move |socket| handle_socket(socket, state, room, name, ip, turn))
+        .on_upgrade(move |socket| handle_socket(socket, state, room, name, ip, host))
 }
 
 async fn handle_socket(
@@ -719,7 +716,7 @@ async fn handle_socket(
     room: String,
     name: String,
     ip: IpAddr,
-    turn: Option<turn::Credentials>,
+    host: Option<String>,
 ) {
     let mut pool = None;
     if let Some(challenges) = &state.challenges {
@@ -733,6 +730,12 @@ async fn handle_socket(
             }
         }
     }
+
+    // Relays are paid from the same pool as joining.
+    let turn = match &state.turn {
+        Some(turn) => turn.credentials_for(host.as_deref(), pool.as_deref()).await,
+        None => None,
+    };
 
     let (tx, mut rx) = mpsc::channel(OUTGOING_QUEUE);
     let settings = ClientSettings {

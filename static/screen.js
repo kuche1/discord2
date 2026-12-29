@@ -141,6 +141,7 @@ function onConnectionTrouble(pc, onTrouble) {
 
 function newPeerConnection(remoteId, side, relay = false) {
   const pc = new RTCPeerConnection(rtcConfig(relay));
+  if (relay) watchRelayed(pc);
   pc.onicecandidate = (e) => {
     if (e.candidate) signal(remoteId, { pc: side, type: "candidate", candidate: e.candidate.toJSON() });
   };

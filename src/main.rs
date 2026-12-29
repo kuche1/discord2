@@ -151,6 +151,25 @@ async fn main() -> ExitCode {
             .expect("valid header name"),
     ));
 
+    let challenges = config.challenge.enabled.then(|| {
+        Arc::new(challenge::Challenges::new(challenge::Settings {
+            memory_kib: config.challenge.memory_kib,
+            max_quota: config.challenge.max_quota,
+            decay_percent_per_hour: config.challenge.quota_decay_percent_per_hour,
+            max_file_bytes: config.uploads.max_file_size_mb * MIB,
+            costs: challenge::Costs {
+                join: config.challenge.join_cost,
+                message: config.challenge.message_cost,
+                upload: config.challenge.upload_cost,
+                upload_per_mb: config.challenge.upload_cost_per_mb,
+                download: config.challenge.download_cost,
+                download_per_mb: config.challenge.download_cost_per_mb,
+                relay: config.challenge.relay_cost,
+                relay_per_mb: config.challenge.relay_cost_per_mb,
+            },
+        }))
+    });
+
     // STUN, and TURN on the same port.
     let mut turn = None;
     if config.stun.enabled {
@@ -169,7 +188,12 @@ async fn main() -> ExitCode {
                 port_max: config.turn.relay_port_max,
                 max_allocations_per_client: config.turn.max_allocations_per_client,
             };
-            let server = Arc::new(turn::Turn::new(socket.clone(), throttle.clone(), settings));
+            let server = Arc::new(turn::Turn::new(
+                socket.clone(),
+                throttle.clone(),
+                challenges.clone(),
+                settings,
+            ));
             tokio::spawn(turn::run_cleanup(server.clone()));
             turn = Some(server);
             tracing::info!(
@@ -182,23 +206,6 @@ async fn main() -> ExitCode {
         }
         tokio::spawn(stun::run(socket, throttle.clone(), turn.clone()));
     }
-
-    let challenges = config.challenge.enabled.then(|| {
-        Arc::new(challenge::Challenges::new(challenge::Settings {
-            memory_kib: config.challenge.memory_kib,
-            max_quota: config.challenge.max_quota,
-            decay_percent_per_hour: config.challenge.quota_decay_percent_per_hour,
-            max_file_bytes: config.uploads.max_file_size_mb * MIB,
-            costs: challenge::Costs {
-                join: config.challenge.join_cost,
-                message: config.challenge.message_cost,
-                upload: config.challenge.upload_cost,
-                upload_per_mb: config.challenge.upload_cost_per_mb,
-                download: config.challenge.download_cost,
-                download_per_mb: config.challenge.download_cost_per_mb,
-            },
-        }))
-    });
 
     let state = Arc::new(AppState {
         rooms: room::Rooms::new(

@@ -228,9 +228,27 @@ function renderQuota() {
       `Joining a room: ${n(costs.join)}\n` +
       `Message: ${n(costs.message)}\n` +
       `Upload: ${n(costs.upload)} + ${n(costs.upload_per_mb)} per MB\n` +
-      `Download: ${n(costs.download)} + ${n(costs.download_per_mb)} per MB`;
+      `Download: ${n(costs.download)} + ${n(costs.download_per_mb)} per MB\n` +
+      `Call through the server (when a direct connection fails): ${n(costs.relay)} + ${n(costs.relay_per_mb)} per MB`;
   }
 }
+
+// Connections through the server's relay are paid per MB as they go, so
+// while there are any, the balance is checked often (to fill up in time).
+const relayedConnections = new Set();
+
+function watchRelayed(pc) {
+  relayedConnections.add(pc);
+}
+
+setInterval(async () => {
+  for (const pc of relayedConnections) {
+    if (pc.connectionState === "closed" || pc.connectionState === "failed") relayedConnections.delete(pc);
+  }
+  if (!quotaOn || !relayedConnections.size || !fillSignal || fillSignal.aborted) return;
+  await refreshQuota(fillSignal).catch(() => {});
+  fillPool();
+}, 5000);
 
 // Quota fade over time: check now and then whether to top the pool up.
 setInterval(async () => {
