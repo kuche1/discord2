@@ -191,6 +191,7 @@ audio.media { width: min(400px, 100%); }
 }
 .file-card a { color: #00a8fc; overflow-wrap: anywhere; }
 .file-card .size { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.file-card.deleted .name { color: var(--muted); text-decoration: line-through; overflow-wrap: anywhere; }
 
 #messages li.upload { display: flex; gap: 10px; align-items: baseline; }
 .link-button {

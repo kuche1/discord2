@@ -141,6 +141,14 @@ function handle(msg) {
     case "message":
       addMessage(msg.message, msg.author_member);
       break;
+    case "deleted":
+      // Removed by the server's storage cleanup.
+      for (const id of msg.messages) messagesEl.querySelector(`li[data-id="${id}"]`)?.remove();
+      for (const id of msg.files) {
+        const li = messagesEl.querySelector(`li[data-file="${id}"]`);
+        if (li) li.replaceWith(buildFileLine({ ...li.message, file: { ...li.message.file, deleted: true } }, li.authorMember));
+      }
+      break;
     case "error":
       addSystemLine(`Error: ${msg.message}`);
       break;
@@ -260,8 +268,9 @@ function formatTime(ms) {
   return date.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + time;
 }
 
-function buildChatLine({ author, text, sent_at }, authorMember) {
+function buildChatLine({ id, author, text, sent_at }, authorMember) {
   const li = messageItem(author, authorMember, sent_at);
+  li.dataset.id = id;
   const body = document.createElement("div");
   body.className = "text";
   body.textContent = text; // textContent, never innerHTML: no HTML injection
@@ -269,8 +278,28 @@ function buildChatLine({ author, text, sent_at }, authorMember) {
   return li;
 }
 
-function buildFileLine({ author, file, sent_at }, authorMember) {
+function buildFileLine(message, authorMember) {
+  const { author, file, sent_at } = message;
   const li = messageItem(author, authorMember, sent_at);
+  li.dataset.id = message.id;
+  li.dataset.file = file.id;
+  // Kept so the line can be rebuilt when the file is deleted.
+  li.message = message;
+  li.authorMember = authorMember;
+
+  if (file.deleted) {
+    const card = document.createElement("div");
+    card.className = "file-card deleted";
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = file.name;
+    const note = document.createElement("span");
+    note.className = "size";
+    note.textContent = "file deleted";
+    card.append(name, note);
+    li.append(card);
+    return li;
+  }
 
   if (file.kind === "image") {
     const link = document.createElement("a");

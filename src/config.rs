@@ -69,11 +69,56 @@ runs on the same machine)."#,
         about: "Longest chat message, in characters. Must be between 1 and 100000.",
     },
     Setting {
+        section: "chat",
+        key: "keep_days",
+        default: "365",
+        about: "Messages older than this many days are deleted, together with the
+files they shared. 0 = no age limit.",
+    },
+    Setting {
+        section: "chat",
+        key: "max_total_size_mb",
+        default: "512",
+        about: "Most disk space all messages together may use, in MiB, for the whole
+server (this is the size of data.db). When it is reached, the oldest
+messages are deleted to make room. Must be at least 16.",
+    },
+    Setting {
         section: "uploads",
         key: "max_file_size_mb",
         default: "100",
         about: "Largest file a user may upload, in MiB (1 MiB = 1024 * 1024 bytes).
 Must be at least 1.",
+    },
+    Setting {
+        section: "uploads",
+        key: "keep_days",
+        default: "30",
+        about: "Uploaded files older than this many days are deleted; their chat
+messages stay and show that the file was deleted. 0 = no age limit.",
+    },
+    Setting {
+        section: "uploads",
+        key: "max_total_size_mb",
+        default: "5120",
+        about: "Most disk space all uploaded files together may use, in MiB, for the
+whole server. It is never exceeded: when it is reached, new uploads are
+refused until the oldest files have been deleted. Must be at least
+uploads.max_file_size_mb.",
+    },
+    Setting {
+        section: "storage",
+        key: "cleanup_start_percent",
+        default: "80",
+        about: "When chat or uploads reach this percentage of their max_total_size_mb,
+the oldest messages or files start being deleted...",
+    },
+    Setting {
+        section: "storage",
+        key: "cleanup_target_percent",
+        default: "70",
+        about: "...until usage is back down to this percentage. Must be lower than
+storage.cleanup_start_percent.",
     },
     Setting {
         section: "webrtc",
@@ -145,6 +190,7 @@ pub struct Config {
     pub server: ServerConfig,
     pub chat: ChatConfig,
     pub uploads: UploadsConfig,
+    pub storage: StorageConfig,
     pub webrtc: WebrtcConfig,
     pub log: LogConfig,
 }
@@ -165,12 +211,23 @@ pub struct ServerConfig {
 #[serde(deny_unknown_fields)]
 pub struct ChatConfig {
     pub max_message_chars: usize,
+    pub keep_days: u64,
+    pub max_total_size_mb: u64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UploadsConfig {
     pub max_file_size_mb: u64,
+    pub keep_days: u64,
+    pub max_total_size_mb: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageConfig {
+    pub cleanup_start_percent: u64,
+    pub cleanup_target_percent: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -384,6 +441,25 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
     if config.uploads.max_file_size_mb == 0 {
         return Err("uploads.max_file_size_mb must be at least 1".into());
     }
+    if config.chat.max_total_size_mb < 16 {
+        return Err("chat.max_total_size_mb must be at least 16".into());
+    }
+    if config.uploads.max_total_size_mb < config.uploads.max_file_size_mb {
+        return Err(format!(
+            "uploads.max_total_size_mb ({}) must be at least uploads.max_file_size_mb ({})",
+            config.uploads.max_total_size_mb, config.uploads.max_file_size_mb
+        ));
+    }
+    let storage = &config.storage;
+    if !(1..=100).contains(&storage.cleanup_start_percent) {
+        return Err("storage.cleanup_start_percent must be between 1 and 100".into());
+    }
+    if storage.cleanup_target_percent >= storage.cleanup_start_percent {
+        return Err(format!(
+            "storage.cleanup_target_percent ({}) must be lower than storage.cleanup_start_percent ({})",
+            storage.cleanup_target_percent, storage.cleanup_start_percent
+        ));
+    }
     if let Some(bad) = config
         .webrtc
         .stun_servers
@@ -516,6 +592,12 @@ mod tests {
         assert!(check("chat.max_message_chars = 100001").contains("max_message_chars"));
         assert!(check("webrtc.stun_servers = [\"http://x\"]").contains("stun_servers"));
         assert!(check("webrtc.stun_servers = \"stun:x\"").contains("stun_servers"));
+        assert!(check("chat.max_total_size_mb = 15").contains("max_total_size_mb"));
+        assert!(check("uploads.max_total_size_mb = 99").contains("max_file_size_mb (100)"));
+        assert!(check("storage.cleanup_start_percent = 101").contains("cleanup_start_percent"));
+        assert!(check("storage.cleanup_target_percent = 80").contains("lower than"));
+        assert!(check("chat.keep_days = -1").contains("keep_days"));
         resolve(&doc("webrtc.stun_servers = []")).unwrap();
+        resolve(&doc("chat.keep_days = 0\nuploads.keep_days = 0")).unwrap();
     }
 }

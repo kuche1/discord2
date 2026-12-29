@@ -2,6 +2,7 @@ mod config;
 mod db;
 mod files;
 mod room;
+mod storage;
 
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -23,6 +24,7 @@ const STATIC_DIR: &str = "static";
 /// State shared by every request handler.
 pub struct AppState {
     pub db: Arc<db::Db>,
+    pub storage: Arc<storage::Storage>,
     pub rooms: room::Rooms,
     /// Where uploaded files are stored.
     pub upload_dir: PathBuf,
@@ -105,13 +107,36 @@ async fn main() -> ExitCode {
         }
     };
 
+    const MIB: u64 = 1024 * 1024;
+    let limits = storage::Limits {
+        chat_keep_days: config.chat.keep_days,
+        chat_max_bytes: config.chat.max_total_size_mb * MIB,
+        uploads_keep_days: config.uploads.keep_days,
+        uploads_max_bytes: config.uploads.max_total_size_mb * MIB,
+        cleanup_start_percent: config.storage.cleanup_start_percent,
+        cleanup_target_percent: config.storage.cleanup_target_percent,
+    };
+    let storage = Arc::new(storage::Storage::new(
+        db.clone(),
+        upload_dir.clone(),
+        limits,
+    ));
+    if let Err(e) = storage.check_upload_dir() {
+        tracing::error!("could not check {}: {e}", upload_dir.display());
+        return ExitCode::FAILURE;
+    }
+
     let state = Arc::new(AppState {
-        rooms: room::Rooms::new(db.clone(), config.chat.max_message_chars),
+        rooms: room::Rooms::new(storage.clone(), config.chat.max_message_chars),
+        storage,
         db,
         upload_dir,
-        max_upload_bytes: max_upload_mb * 1024 * 1024,
+        max_upload_bytes: max_upload_mb * MIB,
         stun_servers: config.webrtc.stun_servers.clone(),
     });
+    // Deletes old messages and files, now and then every minute.
+    tokio::spawn(storage::run_cleanup(state.clone()));
+
     // The multipart body is a little larger than the file itself.
     let upload_body_limit = (state.max_upload_bytes + 64 * 1024) as usize;
 

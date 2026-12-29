@@ -32,9 +32,10 @@ use tokio::sync::mpsc;
 
 use crate::{
     AppState,
-    db::{Db, Page, StoredMessage},
+    db::{Deleted, Page, StoredMessage},
     files::FileInfo,
     is_valid_room_name,
+    storage::{Storage, StoreError},
 };
 
 pub type MemberId = u64;
@@ -56,7 +57,7 @@ const OUTGOING_QUEUE: usize = 256;
 pub struct Rooms {
     rooms: Mutex<HashMap<String, Room>>,
     next_id: AtomicU64,
-    db: Arc<Db>,
+    storage: Arc<Storage>,
     max_message_chars: usize,
 }
 
@@ -133,6 +134,12 @@ enum ServerMsg<'a> {
         /// The connected member who sent it (history entries don't have one).
         author_member: MemberId,
     },
+    /// Messages and files removed by the storage cleanup. Deleted files'
+    /// messages stay and should show that the file is gone.
+    Deleted {
+        messages: Vec<i64>,
+        files: Vec<&'a str>,
+    },
     /// A member started or stopped sharing their screen.
     Sharing {
         id: MemberId,
@@ -176,6 +183,30 @@ fn encode(msg: &ServerMsg) -> Utf8Bytes {
         .into()
 }
 
+/// Tells each open room about its deleted messages and files.
+fn announce_deleted(rooms: &HashMap<String, Room>, deleted: &Deleted) {
+    if deleted.messages.is_empty() && deleted.files.is_empty() {
+        return;
+    }
+    for (name, room) in rooms {
+        let messages: Vec<i64> = deleted
+            .messages
+            .iter()
+            .filter(|(r, _)| r == name)
+            .map(|&(_, id)| id)
+            .collect();
+        let files: Vec<&str> = deleted
+            .files
+            .iter()
+            .filter(|(r, _)| r == name)
+            .map(|(_, id)| id.as_str())
+            .collect();
+        if !messages.is_empty() || !files.is_empty() {
+            room.broadcast(&ServerMsg::Deleted { messages, files }, None);
+        }
+    }
+}
+
 impl Room {
     /// Queue a message for every member except `except`.
     fn broadcast(&self, msg: &ServerMsg, except: Option<MemberId>) {
@@ -198,13 +229,19 @@ impl Member {
 }
 
 impl Rooms {
-    pub fn new(db: Arc<Db>, max_message_chars: usize) -> Rooms {
+    pub fn new(storage: Arc<Storage>, max_message_chars: usize) -> Rooms {
         Rooms {
             rooms: Mutex::default(),
             next_id: AtomicU64::new(0),
-            db,
+            storage,
             max_message_chars,
         }
+    }
+
+    /// Tells everyone in the open rooms which messages and files were
+    /// deleted (by the storage cleanup).
+    pub fn announce_deleted(&self, deleted: &Deleted) {
+        announce_deleted(&self.rooms.lock().unwrap(), deleted);
     }
 
     /// Largest WebSocket message we accept: room for the longest chat
@@ -249,6 +286,7 @@ impl Rooms {
             .collect();
         members.sort_by_key(|m| m.id);
         let history = self
+            .storage
             .db
             .messages_before(room_name, None, HISTORY_ON_JOIN)
             .unwrap_or_else(|e| {
@@ -313,12 +351,11 @@ impl Rooms {
         room_name: &str,
         from: &MemberInfo,
         file: &FileInfo,
-    ) -> rusqlite::Result<()> {
+    ) -> Result<(), StoreError> {
         // Held while storing, so messages reach everyone in the order of their ids.
         let rooms = self.rooms.lock().unwrap();
-        let message = self
-            .db
-            .add_file(room_name, &from.name, file, now_millis())?;
+        let (message, deleted) = self.storage.add_file(room_name, &from.name, file)?;
+        announce_deleted(&rooms, &deleted);
         if let Some(room) = rooms.get(room_name) {
             room.broadcast(
                 &ServerMsg::Message {
@@ -333,6 +370,7 @@ impl Rooms {
 
     fn handle_client_text(&self, room_name: &str, me: &MemberInfo, raw: &str) {
         let mut rooms = self.rooms.lock().unwrap();
+        let rooms = &mut *rooms;
         let Some(room) = rooms.get_mut(room_name) else {
             return;
         };
@@ -356,12 +394,16 @@ impl Rooms {
                 if text.chars().count() > self.max_message_chars {
                     return reply_error(room, "message too long");
                 }
-                let message = match self.db.add_chat(room_name, &me.name, text, now_millis()) {
-                    Ok(message) => message,
+                let (message, deleted) = match self.storage.add_chat(room_name, &me.name, text) {
+                    Ok(stored) => stored,
                     Err(e) => {
                         tracing::error!(room = room_name, "failed to store message: {e}");
                         return reply_error(room, "could not save the message");
                     }
+                };
+                announce_deleted(rooms, &deleted);
+                let Some(room) = rooms.get(room_name) else {
+                    return;
                 };
                 room.broadcast(
                     &ServerMsg::Message {
@@ -372,16 +414,18 @@ impl Rooms {
                 );
             }
             ClientMsg::History { before } => {
-                let page = match self
-                    .db
-                    .messages_before(room_name, Some(before), HISTORY_PAGE)
-                {
-                    Ok(page) => page,
-                    Err(e) => {
-                        tracing::error!(room = room_name, "failed to load history: {e}");
-                        return reply_error(room, "could not load older messages");
-                    }
-                };
+                let page =
+                    match self
+                        .storage
+                        .db
+                        .messages_before(room_name, Some(before), HISTORY_PAGE)
+                    {
+                        Ok(page) => page,
+                        Err(e) => {
+                            tracing::error!(room = room_name, "failed to load history: {e}");
+                            return reply_error(room, "could not load older messages");
+                        }
+                    };
                 if let Some(m) = room.members.get(&me.id) {
                     let msg = ServerMsg::History {
                         before,
@@ -419,7 +463,7 @@ impl Rooms {
     }
 }
 
-fn now_millis() -> u64 {
+pub fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

@@ -24,7 +24,7 @@ use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use crate::{AppState, is_valid_room_name};
+use crate::{AppState, is_valid_room_name, storage::StorageFull};
 
 const MAX_FILE_NAME_CHARS: usize = 200;
 
@@ -65,10 +65,12 @@ pub struct FileInfo {
     pub mime: String,
     pub kind: FileKind,
     pub url: String,
+    /// Removed by the storage cleanup; the message that shared it stays.
+    pub deleted: bool,
 }
 
 /// Builds a [`FileInfo`] from what is stored; `kind` and `url` are derived.
-pub fn file_info(id: String, name: String, size: u64, mime: String) -> FileInfo {
+pub fn file_info(id: String, name: String, size: u64, mime: String, deleted: bool) -> FileInfo {
     FileInfo {
         url: format!("/files/{id}/{}", percent_encode(&name)),
         kind: kind_of(&mime),
@@ -76,6 +78,7 @@ pub fn file_info(id: String, name: String, size: u64, mime: String) -> FileInfo 
         name,
         size,
         mime,
+        deleted,
     }
 }
 
@@ -99,6 +102,25 @@ pub async fn upload(
         return (StatusCode::FORBIDDEN, "you are not connected to this room").into_response();
     };
 
+    // Reserve space before receiving anything, so uploads can never take
+    // more than the storage limit, even several at once. The request size
+    // is a little more than the file's (multipart headers).
+    let max_bytes = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .unwrap_or(state.max_upload_bytes)
+        .min(state.max_upload_bytes);
+    let _reservation = match state.storage.reserve_upload(max_bytes) {
+        Ok(reservation) => reservation,
+        Err(StorageFull) => {
+            return (
+                StatusCode::INSUFFICIENT_STORAGE,
+                "the server's storage is full, try again shortly",
+            )
+                .into_response();
+        }
+    };
+
     let mut field = loop {
         match multipart.next_field().await {
             Ok(Some(field)) if field.name() == Some("file") => break field,
@@ -112,7 +134,7 @@ pub async fn upload(
     let id = uuid::Uuid::new_v4().simple().to_string();
     let data_path = state.upload_dir.join(&id);
 
-    let size = match save_field(&mut field, &data_path, state.max_upload_bytes).await {
+    let size = match save_field(&mut field, &data_path, max_bytes).await {
         Ok(size) if size > 0 => size,
         result => {
             let _ = tokio::fs::remove_file(&data_path).await;
@@ -127,7 +149,7 @@ pub async fn upload(
         .first_or_octet_stream()
         .essence_str()
         .to_owned();
-    let info = file_info(id, name, size, mime);
+    let info = file_info(id, name, size, mime, false);
 
     if let Err(e) = state.rooms.post_file(&room, &uploader, &info) {
         tracing::error!("failed to record upload: {e}");
@@ -174,12 +196,15 @@ pub async fn download(
     }
     let info = match state.db.file(&id) {
         Ok(Some(info)) => info,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such file").into_response(),
         Err(e) => {
             tracing::error!(file = id, "failed to look up file: {e}");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    if info.deleted {
+        return (StatusCode::GONE, "this file was deleted").into_response();
+    }
 
     // ServeFile handles Range requests (seeking in videos) and caching headers.
     let Ok(response) = ServeFile::new(state.upload_dir.join(&id))
