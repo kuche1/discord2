@@ -54,6 +54,7 @@ body.landing {
 .buttons h1 { margin: 0 0 8px; text-align: center; }
 .buttons button { padding: 14px; font-size: 17px; }
 .error { color: #f23f43; }
+.hint { font-size: 13px; }
 
 /* Room page */
 body.room {

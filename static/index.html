@@ -13,20 +13,34 @@
     <button id="join">Join room</button>
   </main>
 
+  <dialog id="create-dialog">
+    <form id="create-form" method="dialog">
+      <h2>Create room</h2>
+      <input id="create-input" placeholder="room-name" maxlength="64" required autofocus>
+      <p class="hint">Anyone who knows the name can join.</p>
+      <p id="create-error" class="error" hidden>Use only letters, digits, "-" and "_" (up to 64).</p>
+      <button type="submit">Create</button>
+    </form>
+  </dialog>
+
   <dialog id="join-dialog">
     <form id="join-form" method="dialog">
       <h2>Join room</h2>
-      <input id="room-input" placeholder="Room link or name" required autofocus>
+      <input id="join-input" placeholder="Room link or name" required autofocus>
       <p id="join-error" class="error" hidden>Not a valid room link or name.</p>
       <button type="submit">Join</button>
     </form>
   </dialog>
 
   <script>
+    const $ = (id) => document.getElementById(id);
+
     function randomRoomName() {
       const bytes = crypto.getRandomValues(new Uint8Array(6));
       return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
     }
+
+    const ROOM_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
     // Accepts a full invite link (".../r/name") or just the room name.
     function parseRoom(text) {
@@ -34,55 +48,92 @@
       return match ? match[1] : null;
     }
 
-    document.getElementById("create").onclick = () => {
-      location.href = "/r/" + randomRoomName();
+    // Each popup gets its own history entry ("#create", "#join"), so the
+    // browser's back button closes it and returns to the main menu.
+    const popups = {
+      "#create": {
+        dialog: $("create-dialog"),
+        onOpen() {
+          $("create-error").hidden = true;
+          const input = $("create-input");
+          input.value = randomRoomName();
+          setTimeout(() => input.select()); // type to replace the suggestion
+        },
+        roomFrom() {
+          const name = $("create-input").value.trim();
+          if (ROOM_NAME.test(name)) return name;
+          $("create-error").hidden = false;
+          return null;
+        },
+      },
+      "#join": {
+        dialog: $("join-dialog"),
+        onOpen() {
+          $("join-error").hidden = true;
+        },
+        roomFrom() {
+          const name = parseRoom($("join-input").value);
+          if (name) return name;
+          $("join-error").hidden = false;
+          return null;
+        },
+      },
     };
 
-    const dialog = document.getElementById("join-dialog");
-    const error = document.getElementById("join-error");
-
-    // The join popup gets its own history entry ("#join"), so the browser's
-    // back button closes it and returns to the main menu.
     let leavingPage = false;
 
-    function openJoin() {
-      error.hidden = true;
-      if (!dialog.open) dialog.showModal();
+    function openPopup(hash) {
+      const popup = popups[hash];
+      if (popup.dialog.open) return;
+      popup.onOpen();
+      popup.dialog.showModal();
     }
 
-    document.getElementById("join").onclick = () => {
+    function closeOtherPopups(keepHash) {
+      for (const [hash, popup] of Object.entries(popups)) {
+        if (hash !== keepHash && popup.dialog.open) popup.dialog.close();
+      }
+    }
+
+    $("create").onclick = () => {
+      history.pushState(null, "", "#create");
+      openPopup("#create");
+    };
+    $("join").onclick = () => {
       history.pushState(null, "", "#join");
-      openJoin();
+      openPopup("#join");
     };
 
     // Back/forward buttons.
     window.onpopstate = () => {
-      if (location.hash === "#join") openJoin();
-      else if (dialog.open) dialog.close();
+      closeOtherPopups(location.hash);
+      if (popups[location.hash]) openPopup(location.hash);
     };
 
-    // Closed some other way (e.g. Escape): drop the "#join" history entry too.
-    dialog.onclose = () => {
-      if (location.hash === "#join" && !leavingPage) history.back();
-    };
+    for (const [hash, popup] of Object.entries(popups)) {
+      // Closed some other way (e.g. Escape): drop its history entry too.
+      popup.dialog.onclose = () => {
+        if (location.hash === hash && !leavingPage) history.back();
+      };
 
-    document.getElementById("join-form").onsubmit = (e) => {
-      const room = parseRoom(document.getElementById("room-input").value);
-      if (!room) {
-        e.preventDefault();
-        error.hidden = false;
-        return;
-      }
-      leavingPage = true;
-      // Replace the "#join" entry, so "back" from the room goes to the main menu.
-      location.replace("/r/" + room);
-    };
+      popup.dialog.querySelector("form").onsubmit = (e) => {
+        const room = popup.roomFrom();
+        if (!room) {
+          e.preventDefault();
+          return;
+        }
+        leavingPage = true;
+        // Replace the popup's entry, so "back" from the room goes to the main menu.
+        location.replace("/r/" + room);
+      };
+    }
 
-    // Opened directly at "/#join": put the main menu underneath it in history.
-    if (location.hash === "#join") {
+    // Opened directly at "/#create" or "/#join": put the main menu underneath it.
+    if (popups[location.hash]) {
+      const hash = location.hash;
       history.replaceState(null, "", "/");
-      history.pushState(null, "", "#join");
-      openJoin();
+      history.pushState(null, "", hash);
+      openPopup(hash);
     }
   </script>
 </body>
