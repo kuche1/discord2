@@ -9,14 +9,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::{AppState, challenge::is_valid_pool_id, throttle::ClientIp};
-
-#[derive(Serialize)]
-pub struct Balance {
-    pub quota: u64,
-}
 
 /// `POST /api/quota/challenge`: a puzzle to solve for quota, or null if
 /// quota isn't used.
@@ -30,9 +25,14 @@ pub struct Deposit {
     challenge: String,
     /// A string, as JavaScript numbers can't hold every u64.
     nonce: String,
+    /// The cost of what the browser saves up for, when that is more than
+    /// the maximum (see `challenge.rs`).
+    #[serde(default)]
+    saving_for: u64,
 }
 
-/// `POST /api/quota/deposit`: adds a solved puzzle's quota to a pool.
+/// `POST /api/quota/deposit`: adds a solved puzzle's quota to a pool;
+/// returns what the pool holds.
 pub async fn deposit(
     State(state): State<Arc<AppState>>,
     Extension(ClientIp(ip)): Extension<ClientIp>,
@@ -45,10 +45,16 @@ pub async fn deposit(
         return (StatusCode::BAD_REQUEST, "invalid nonce").into_response();
     };
     match challenges
-        .deposit(&deposit.pool, &deposit.challenge, nonce, ip)
+        .deposit(
+            &deposit.pool,
+            &deposit.challenge,
+            nonce,
+            deposit.saving_for,
+            ip,
+        )
         .await
     {
-        Ok(quota) => Json(Balance { quota }).into_response(),
+        Ok(balance) => Json(balance).into_response(),
         Err(reason) => (StatusCode::FORBIDDEN, reason).into_response(),
     }
 }
@@ -67,8 +73,5 @@ pub async fn balance(State(state): State<Arc<AppState>>, Json(pool): Json<PoolId
     if !is_valid_pool_id(&pool.pool) {
         return (StatusCode::BAD_REQUEST, "invalid pool").into_response();
     }
-    Json(Balance {
-        quota: challenges.quota(&pool.pool),
-    })
-    .into_response()
+    Json(challenges.balance(&pool.pool)).into_response()
 }

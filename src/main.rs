@@ -188,6 +188,7 @@ async fn main() -> ExitCode {
             memory_kib: config.challenge.memory_kib,
             max_quota: config.challenge.max_quota,
             decay_percent_per_hour: config.challenge.quota_decay_percent_per_hour,
+            max_file_bytes: config.uploads.max_file_size_mb * MIB,
             costs: challenge::Costs {
                 join: config.challenge.join_cost,
                 message: config.challenge.message_cost,

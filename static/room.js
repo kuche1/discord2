@@ -117,7 +117,7 @@ function handle(msg) {
       break;
     }
     case "quota":
-      setQuota(msg.quota);
+      setBalance(msg);
       break;
     case "refused":
       notLetIn = msg.reason;
@@ -443,7 +443,8 @@ function buildFile(file) {
   el.unlock = () => {
     el.unlocking = true;
     size.textContent = `${formatSize(file.size)} · loading…`;
-    unlockFile(file)
+    const onProgress = (p) => { size.textContent = `${formatSize(file.size)} · filling quota ${p}%`; };
+    unlockFile(file, onProgress)
       .then((url) => {
         size.textContent = formatSize(file.size);
         for (const set of setUrl) set(url);
@@ -458,6 +459,16 @@ function buildFile(file) {
         }
       });
   };
+  // One costing more than the maximum quota takes a while to save up for,
+  // so it is opened on click rather than as it comes into view.
+  el.waitForClick = () => {
+    size.textContent = `${formatSize(file.size)} · click to open (${downloadCost(file.size).toLocaleString()} quota)`;
+    link.onclick = (e) => {
+      if (link.getAttribute("href") !== "#") return;
+      e.preventDefault();
+      if (!el.unlocking) el.unlock();
+    };
+  };
   fileObserver.observe(el);
   return el;
 }
@@ -467,7 +478,8 @@ const fileObserver = new IntersectionObserver((entries) => {
   for (const entry of entries) {
     if (!entry.isIntersecting || !joined) continue;
     fileObserver.unobserve(entry.target);
-    entry.target.unlock();
+    if (quotaOn && downloadCost(entry.target.file.size) > maxQuota) entry.target.waitForClick();
+    else entry.target.unlock();
   }
 }, { root: messagesEl, rootMargin: "300px" });
 
@@ -487,13 +499,14 @@ const unlockedFiles = new Map();
  * The address to download a file with: paid for with quota (more for
  * bigger files), it works from this browser's address for an hour.
  */
-function unlockFile(file) {
+function unlockFile(file, onProgress) {
   if (!quotaOn) return Promise.resolve(file.url);
   const known = unlockedFiles.get(file.id);
   if (known && Date.now() - known.at < 50 * 60 * 1000) return known.url;
   const signal = connection.signal;
   const url = (async () => {
-    await takeQuota(downloadCost(file.size), signal, { urgent: false });
+    const cost = downloadCost(file.size);
+    await takeQuota(cost, signal, { urgent: cost > maxQuota, onProgress }); // big ones: clicked
     const response = await fetch(
       `/api/rooms/${encodeURIComponent(room)}/files/${file.id}/unlock`,
       { method: "POST", headers: { "X-Member-Token": myToken }, signal },
@@ -503,7 +516,7 @@ function unlockFile(file) {
       throw new Error((await response.text()) || `error ${response.status}`);
     }
     const unlocked = await response.json();
-    setQuota(unlocked.quota);
+    setBalance(unlocked);
     return unlocked.url;
   })();
   unlockedFiles.set(file.id, { at: Date.now(), url });
@@ -748,7 +761,9 @@ async function uploadAttachment(a, file) {
       return attachmentFailed(a, xhr.responseText || `error ${xhr.status}`);
     }
     const left = xhr.getResponseHeader("X-Quota");
-    if (left !== null) setQuota(Number(left));
+    if (left !== null) {
+      setBalance({ quota: Number(left), extra: Number(xhr.getResponseHeader("X-Quota-Extra") || 0) });
+    }
     a.xhr = null;
     a.id = JSON.parse(xhr.responseText).id;
     a.size = file.size;

@@ -5,7 +5,8 @@
 // Joining a room, each message, upload and download is paid from it at
 // once; only when the pool runs short does anyone wait. The pool can hold
 // only so much quota, and it slowly fades, so the filling continues now
-// and then.
+// and then. Something costing more than the maximum (a big file) is saved
+// up for past it: that extra can only pay for such things.
 
 /** This browser's pool: a secret id it makes up and keeps. */
 const POOL_ID = (() => {
@@ -22,7 +23,10 @@ const MIB = 1024 * 1024;
 const PUZZLE_QUOTA = 1000; // quota per puzzle (see PUZZLE_ATTEMPTS in challenge.rs)
 let quotaOn = false; // the server charges quota
 let quota = 0;       // our idea of the pool's quota; the server's word wins
+let extra = 0;       // saved up past the maximum, for things that cost more
 let maxQuota = 0;
+let maxCost = 0;     // what the most expensive thing costs
+let savingFor = 0;   // the cost of the big thing being saved up for, if any
 let costs = null;     // what things cost, from the server
 let filling = false;  // the background filling is running
 let earning = 0;      // puzzles being solved right now
@@ -37,16 +41,19 @@ function quotaOnWelcome(info, signal) {
   quotaOn = info != null;
   if (!quotaOn) return;
   maxQuota = info.max_quota;
+  maxCost = info.max_cost;
   costs = info.costs;
   quota = info.quota;
+  extra = info.extra;
   fillSignal = signal;
   renderQuota();
   fillPool();
 }
 
-/** The server said how much quota is left (after paying for something). */
-function setQuota(n) {
-  quota = n;
+/** The server said what is left (after paying for something). */
+function setBalance(balance) {
+  quota = balance.quota;
+  extra = balance.extra;
   renderQuota();
   fillPool();
 }
@@ -58,12 +65,15 @@ async function refreshQuota(signal) {
     body: JSON.stringify({ pool: POOL_ID }),
     signal,
   });
-  if (response.ok) quota = (await response.json()).quota;
+  if (response.ok) ({ quota, extra } = await response.json());
   renderQuota();
 }
 
-/** Solves one puzzle and deposits it; `onProgress` gets 0-99. */
-async function depositPuzzle(signal, urgent, onProgress) {
+/**
+ * Solves one puzzle and deposits it; `onProgress` gets 0-99. `forCost`:
+ * what it saves up for, when that costs more than the maximum.
+ */
+async function depositPuzzle(signal, urgent, onProgress, forCost = 0) {
   earning++;
   renderQuota();
   try {
@@ -79,11 +89,11 @@ async function depositPuzzle(signal, urgent, onProgress) {
     const deposit = await fetch("/api/quota/deposit", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pool: POOL_ID, challenge: challenge.challenge, nonce }),
+      body: JSON.stringify({ pool: POOL_ID, challenge: challenge.challenge, nonce, saving_for: forCost }),
       signal,
     });
     if (!deposit.ok) throw new Error((await deposit.text()) || `error ${deposit.status}`);
-    quota = (await deposit.json()).quota;
+    ({ quota, extra } = await deposit.json());
     return challenge.attempts;
   } finally {
     earning--;
@@ -100,17 +110,31 @@ async function depositPuzzle(signal, urgent, onProgress) {
  */
 async function takeQuota(cost, signal, { urgent = true, onProgress } = {}) {
   if (!quotaOn) return;
+  // Nothing is charged more than that (an upload's guess can be a bit
+  // over). Both are unknown until joined, but joining is never big.
+  if (maxCost > 0) cost = Math.min(cost, maxCost);
+  const big = maxQuota > 0 && cost > maxQuota; // can use (and save up) the extra
   let puzzle = PUZZLE_QUOTA; // until the server says
-  for (;;) {
-    if (quota >= cost) {
-      quota -= cost; // at once, so nothing else counts on the same quota
-      renderQuota();
-      fillPool();
-      return;
+  try {
+    for (;;) {
+      const usableExtra = big ? extra : 0;
+      if (quota + usableExtra >= cost) {
+        // At once, so nothing else counts on the same quota (extra first,
+        // as the server does).
+        const fromExtra = Math.min(usableExtra, cost);
+        extra -= fromExtra;
+        quota -= cost - fromExtra;
+        return;
+      }
+      if (big) savingFor = Math.max(savingFor, cost);
+      const start = quota + usableExtra;
+      const progress = (p) => onProgress?.(Math.min(99, Math.floor(((start + (p / 100) * puzzle) / cost) * 100)));
+      puzzle = await depositPuzzle(signal, urgent, progress, big ? cost : 0);
     }
-    const start = quota;
-    const progress = (p) => onProgress?.(Math.min(99, Math.floor(((start + (p / 100) * puzzle) / cost) * 100)));
-    puzzle = await depositPuzzle(signal, urgent, progress);
+  } finally {
+    if (big) savingFor = 0;
+    renderQuota();
+    fillPool();
   }
 }
 
@@ -159,20 +183,31 @@ function renderQuota() {
   const zone = document.getElementById("quota-full-zone");
   zone.style.left = `${markPercent}%`;
   zone.style.width = `${Math.max(0, fillPercent - markPercent)}%`;
+  const n = (x) => Math.floor(x).toLocaleString();
   const note = document.getElementById("quota-note");
-  note.textContent = earning > 0 ? `filling… ${earningPercent}%` : full ? "full" : "";
-  note.title = full
-    ? `Full: within ${PUZZLE_QUOTA.toLocaleString()} of the maximum (past the mark on the bar).\n` +
-      "Quota is topped up a puzzle at a time, and saved quota slowly fades."
-    : "";
+  if (savingFor > 0) {
+    note.textContent = `filling for a big file… ${n(quota + extra)} / ${n(savingFor)}`;
+  } else if (earning > 0) {
+    note.textContent = `filling… ${earningPercent}%`;
+  } else {
+    note.textContent = full ? "full" : "";
+  }
+  if (extra >= 1 && savingFor === 0) note.textContent += `${note.textContent ? " · " : ""}+${n(extra)} for big files`;
+  note.title = savingFor > 0 || extra >= 1
+    ? "A file that costs more than the maximum is saved up for past it.\n" +
+      "That extra quota only pays for such files, and slowly fades."
+    : full
+      ? `Full: within ${PUZZLE_QUOTA.toLocaleString()} of the maximum (past the mark on the bar).\n` +
+        "Quota is topped up a puzzle at a time, and saved quota slowly fades."
+      : "";
   if (costs) {
-    const n = (x) => x.toLocaleString();
     panel.title =
       "Joining a room, messages, uploads and downloads cost quota. This keeps\n" +
       "the server from being flooded.\n\n" +
       "Your browser fills it by solving puzzles in the background, so it is\n" +
       `ready when you need it. It can save up to ${n(maxQuota)}; saved quota\n` +
-      "slowly fades.\n\n" +
+      "slowly fades. A file that costs more is saved up for when you send or\n" +
+      "open it.\n\n" +
       `Joining a room: ${n(costs.join)}\n` +
       `Message: ${n(costs.message)}\n` +
       `Upload: ${n(costs.upload)} + ${n(costs.upload_per_mb)} per MB\n` +

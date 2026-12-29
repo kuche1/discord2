@@ -34,7 +34,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     AppState,
-    challenge::{Challenges, Costs, JOIN_PAY_TIMEOUT, is_valid_pool_id},
+    challenge::{Balance, Challenges, Costs, JOIN_PAY_TIMEOUT, is_valid_pool_id},
     db::{Deleted, Page, StoredMessage},
     files::{FileInfo, PendingFile},
     is_valid_room_name,
@@ -210,10 +210,8 @@ enum ServerMsg<'a> {
     Pay {
         cost: u64,
     },
-    /// The quota left in my pool, after paying for something.
-    Quota {
-        quota: u64,
-    },
+    /// What is left in my pool, after paying for something.
+    Quota(Balance),
     /// Not let in; the connection closes.
     Refused {
         reason: &'a str,
@@ -232,8 +230,11 @@ struct PayMsg {
 
 #[derive(Serialize)]
 struct QuotaInfo<'a> {
-    quota: u64,
+    #[serde(flatten)]
+    balance: Balance,
     max_quota: u64,
+    /// What the most expensive action costs (see `challenge.rs`).
+    max_cost: u64,
     costs: &'a Costs,
 }
 
@@ -408,8 +409,9 @@ impl Rooms {
             stun_port: settings.stun_port,
             turn: settings.turn,
             quota: self.challenges.as_ref().map(|c| QuotaInfo {
-                quota: me.pool.as_deref().map_or(0, |p| c.quota(p)),
+                balance: me.pool.as_deref().map(|p| c.balance(p)).unwrap_or_default(),
                 max_quota: c.max_quota(),
+                max_cost: c.max_cost(),
                 costs: c.costs(),
             }),
         };
@@ -566,7 +568,7 @@ impl Rooms {
                     file.sent();
                 }
                 if let Some((_, _, _, left)) = paid {
-                    member.send(me.id, encode(&ServerMsg::Quota { quota: left }));
+                    member.send(me.id, encode(&ServerMsg::Quota(left)));
                 }
                 announce_deleted(rooms, &deleted);
                 let Some(room) = rooms.get(room_name) else {

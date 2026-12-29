@@ -28,7 +28,9 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::{
-    AppState, is_valid_room_name,
+    AppState,
+    challenge::Balance,
+    is_valid_room_name,
     storage::{Reservation, StorageFull},
     throttle::ClientIp,
 };
@@ -183,7 +185,9 @@ pub async fn upload(
     tracing::info!(room, member = uploader.id, %ip, file = info.id, size, name = %info.name, "uploaded");
     let mut response = Json(info).into_response();
     if let Some(left) = quota_left {
-        response.headers_mut().insert("x-quota", left.into());
+        let headers = response.headers_mut();
+        headers.insert("x-quota", left.quota.into());
+        headers.insert("x-quota-extra", left.extra.into());
     }
     response
 }
@@ -192,8 +196,9 @@ pub async fn upload(
 struct Unlocked {
     /// The file's address, with proof that it was paid for.
     url: String,
-    /// Quota left.
-    quota: u64,
+    /// What is left in the pool.
+    #[serde(flatten)]
+    left: Balance,
 }
 
 /// `POST /api/rooms/{room}/files/{id}/unlock`: pays for downloading a file
@@ -219,16 +224,16 @@ pub async fn unlock(
     let (Some(challenges), Some(pool)) = (&state.challenges, &member.pool) else {
         return Json(Unlocked {
             url: info.url,
-            quota: 0,
+            left: Balance::default(),
         })
         .into_response();
     };
     match challenges.spend(pool, challenges.costs().download(info.size)) {
-        Ok(quota) => {
+        Ok(left) => {
             let ticket = challenges.ticket(&info.id, ip);
             Json(Unlocked {
                 url: format!("{}?t={ticket}", info.url),
-                quota,
+                left,
             })
             .into_response()
         }

@@ -212,8 +212,9 @@ server per 4096. Between 64 and 262144.",
         key: "max_quota",
         default: "20000",
         about: "Most quota a browser can have saved up, so nobody can save up for a
-flood. Must be at least the cost of joining and of uploading and
-downloading the biggest allowed file. Browsers solve about 250
+flood. Must be at least the cost of joining and of a message. A file
+costing more can still be sent and downloaded: for it, the browser
+saves up past the maximum, for that file only. Browsers solve about 250
 (Firefox) to 450 (Chrome) attempts a second per processor core, using
 up to 8 cores.",
     },
@@ -734,20 +735,12 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
     if !(0.0..=100.0).contains(&challenge.quota_decay_percent_per_hour) {
         return Err("challenge.quota_decay_percent_per_hour must be between 0 and 100".into());
     }
-    let max_file_mb = config.uploads.max_file_size_mb;
-    let most_expensive = [
-        challenge.join_cost,
-        challenge.message_cost,
-        challenge.upload_cost + challenge.upload_cost_per_mb * max_file_mb,
-        challenge.download_cost + challenge.download_cost_per_mb * max_file_mb,
-    ]
-    .into_iter()
-    .max()
-    .unwrap();
-    if challenge.enabled && challenge.max_quota < most_expensive {
+    // Files may cost more than the maximum (browsers save up past it for
+    // them), but joining and messages can't.
+    let needed = challenge.join_cost.max(challenge.message_cost);
+    if challenge.enabled && challenge.max_quota < needed {
         return Err(format!(
-            "challenge.max_quota ({}) must be at least the most expensive action ({most_expensive} quota, \
-             e.g. uploading or downloading a file of uploads.max_file_size_mb)",
+            "challenge.max_quota ({}) must be at least challenge.join_cost and challenge.message_cost ({needed})",
             challenge.max_quota
         ));
     }

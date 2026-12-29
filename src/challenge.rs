@@ -15,6 +15,14 @@
 //! quota can't be saved up for a flood, a pool holds at most `max_quota`
 //! and slowly loses its quota over time. Pools are kept in memory only.
 //!
+//! An action can cost more than `max_quota` (a big upload or download).
+//! For one, a browser keeps solving past the maximum, saying what it saves
+//! for: the overflow goes to the pool's `extra` part, up to what that
+//! costs (at most the most expensive action there is) and a puzzle more,
+//! as fading keeps it a little short of the exact amount. Only actions
+//! costing more than `max_quota` can spend `extra`, so it can't pay for a
+//! flood of messages either. It fades like the rest.
+//!
 //! Challenges are signed rather than stored: one carries its difficulty
 //! and its expiry time, and the signature proves we made it. Answered ones
 //! are remembered until they expire, so each counts once.
@@ -58,6 +66,8 @@ pub struct Settings {
     pub costs: Costs,
     pub max_quota: u64,
     pub decay_percent_per_hour: f64,
+    /// The biggest file there can be, which sets the most expensive action.
+    pub max_file_bytes: u64,
 }
 
 /// What each action costs, in quota.
@@ -83,6 +93,8 @@ impl Costs {
 
 pub struct Challenges {
     settings: Settings,
+    /// What the most expensive action costs.
+    max_cost: u64,
     secret: [u8; 32],
     /// Answered challenges (by their random part) and when they expire.
     used: Mutex<HashMap<String, u64>>,
@@ -92,8 +104,18 @@ pub struct Challenges {
 }
 
 struct Pool {
+    /// At most `max_quota`.
     quota: f64,
+    /// Above `max_quota`, for actions that cost more (see the top).
+    extra: f64,
     updated: Instant,
+}
+
+/// What a pool holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Balance {
+    pub quota: u64,
+    pub extra: u64,
 }
 
 /// A challenge as sent to browsers.
@@ -114,7 +136,18 @@ pub struct Short {
 
 impl Challenges {
     pub fn new(settings: Settings) -> Challenges {
+        let costs = &settings.costs;
+        let max_cost = [
+            costs.join,
+            costs.message,
+            costs.upload(settings.max_file_bytes),
+            costs.download(settings.max_file_bytes),
+        ]
+        .into_iter()
+        .max()
+        .unwrap();
         Challenges {
+            max_cost,
             settings,
             secret: random_bytes(),
             used: Mutex::default(),
@@ -132,6 +165,10 @@ impl Challenges {
         self.settings.max_quota
     }
 
+    pub fn max_cost(&self) -> u64 {
+        self.max_cost
+    }
+
     /// A puzzle to solve for quota.
     pub fn issue(&self) -> Challenge {
         let memory_kib = self.settings.memory_kib;
@@ -145,16 +182,18 @@ impl Challenges {
         }
     }
 
-    /// Checks a solved puzzle from `ip` and adds its quota to `pool`
-    /// (up to the maximum). Returns the pool's quota, or why the answer is
-    /// refused.
+    /// Checks a solved puzzle from `ip` and adds its quota to `pool`, up
+    /// to the maximum or, past it, to `saving_for` (the cost of the action
+    /// the browser saves up for; see the top). Returns what the pool holds,
+    /// or why the answer is refused.
     pub async fn deposit(
         self: &Arc<Self>,
         pool: &str,
         challenge: &str,
         nonce: u64,
+        saving_for: u64,
         ip: IpAddr,
-    ) -> Result<u64, &'static str> {
+    ) -> Result<Balance, &'static str> {
         if !is_valid_pool_id(pool) {
             return Err("invalid pool");
         }
@@ -201,61 +240,91 @@ impl Challenges {
         let mut pools = self.pools.lock().unwrap();
         let now = Instant::now();
         if pools.len() >= SWEEP_AT {
-            pools.retain(|_, p| self.quota_at(p, now) >= 1.0);
+            pools.retain(|_, p| {
+                self.fade(p, now);
+                p.quota + p.extra >= 1.0
+            });
         }
         let entry = pools.entry(pool.to_owned()).or_insert(Pool {
             quota: 0.0,
+            extra: 0.0,
             updated: now,
         });
-        let quota = self.quota_at(entry, now) + parsed.attempts as f64;
-        entry.quota = quota.min(self.settings.max_quota as f64);
-        entry.updated = now;
-        Ok(entry.quota as u64)
+        self.fade(entry, now);
+        let extra_room = match saving_for.min(self.max_cost) {
+            cost if cost > self.settings.max_quota => {
+                cost - self.settings.max_quota + PUZZLE_ATTEMPTS
+            }
+            _ => 0,
+        };
+        self.add(entry, parsed.attempts as f64, extra_room as f64);
+        Ok(balance(entry))
     }
 
-    /// The quota in `pool` now.
-    pub fn quota(&self, pool: &str) -> u64 {
-        let pools = self.pools.lock().unwrap();
-        pools
-            .get(pool)
-            .map_or(0, |p| self.quota_at(p, Instant::now()) as u64)
-    }
-
-    /// Takes `cost` quota from `pool`; returns what is left.
-    pub fn spend(&self, pool: &str, cost: u64) -> Result<u64, Short> {
+    /// What `pool` holds now.
+    pub fn balance(&self, pool: &str) -> Balance {
         let mut pools = self.pools.lock().unwrap();
-        let now = Instant::now();
+        pools.get_mut(pool).map_or_else(Balance::default, |p| {
+            self.fade(p, Instant::now());
+            balance(p)
+        })
+    }
+
+    /// Takes `cost` quota from `pool`; returns what is left. Only an
+    /// action costing more than `max_quota` can use `extra` (first).
+    pub fn spend(&self, pool: &str, cost: u64) -> Result<Balance, Short> {
+        let mut pools = self.pools.lock().unwrap();
         let Some(entry) = pools.get_mut(pool) else {
             return Err(Short { quota: 0, cost });
         };
-        let quota = self.quota_at(entry, now);
-        if quota < cost as f64 {
+        self.fade(entry, Instant::now());
+        let usable_extra = if cost > self.settings.max_quota {
+            entry.extra
+        } else {
+            0.0
+        };
+        let cost_f = cost as f64;
+        if entry.quota + usable_extra < cost_f {
             return Err(Short {
-                quota: quota as u64,
+                quota: (entry.quota + usable_extra) as u64,
                 cost,
             });
         }
-        entry.quota = quota - cost as f64;
-        entry.updated = now;
-        Ok(entry.quota as u64)
+        let from_extra = usable_extra.min(cost_f);
+        entry.extra -= from_extra;
+        entry.quota -= cost_f - from_extra;
+        Ok(balance(entry))
     }
 
-    /// Gives quota back, e.g. for an upload refused before it started.
+    /// Gives quota back, e.g. for a message that couldn't be stored.
     pub fn refund(&self, pool: &str, quota: u64) {
         let mut pools = self.pools.lock().unwrap();
-        let now = Instant::now();
         if let Some(entry) = pools.get_mut(pool) {
-            let total = self.quota_at(entry, now) + quota as f64;
-            entry.quota = total.min(self.settings.max_quota as f64);
-            entry.updated = now;
+            self.fade(entry, Instant::now());
+            let extra_room =
+                self.max_cost.saturating_sub(self.settings.max_quota) + PUZZLE_ATTEMPTS;
+            self.add(entry, quota as f64, extra_room as f64);
         }
     }
 
-    /// A pool's quota at `now`, after fading since it last changed.
-    fn quota_at(&self, pool: &Pool, now: Instant) -> f64 {
+    /// Adds `quota` to a pool: up to `max_quota`, then into `extra` up to
+    /// `extra_room` (without taking away any it already has).
+    fn add(&self, pool: &mut Pool, quota: f64, extra_room: f64) {
+        let max = self.settings.max_quota as f64;
+        let total = pool.quota + quota;
+        pool.quota = total.min(max);
+        let overflow = (total - max).max(0.0);
+        pool.extra = pool.extra.max((pool.extra + overflow).min(extra_room));
+    }
+
+    /// Brings a pool up to `now`, fading its quota since it last changed.
+    fn fade(&self, pool: &mut Pool, now: Instant) {
         let hours = now.saturating_duration_since(pool.updated).as_secs_f64() / 3600.0;
-        let keep = 1.0 - self.settings.decay_percent_per_hour / 100.0;
-        pool.quota * keep.max(0.0).powf(hours)
+        let keep = (1.0 - self.settings.decay_percent_per_hour / 100.0).max(0.0);
+        let factor = keep.powf(hours);
+        pool.quota *= factor;
+        pool.extra *= factor;
+        pool.updated = now;
     }
 
     /// A download link's proof that `ip` paid for `file`: works for an
@@ -320,6 +389,13 @@ fn ticket_message(file: &str, until: u64, ip: IpAddr) -> Vec<u8> {
 }
 
 /// Pool ids are made up by browsers: 32 hex digits.
+fn balance(pool: &Pool) -> Balance {
+    Balance {
+        quota: pool.quota as u64,
+        extra: pool.extra as u64,
+    }
+}
+
 pub fn is_valid_pool_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -365,7 +441,21 @@ mod tests {
             },
             max_quota,
             decay_percent_per_hour,
+            max_file_bytes: 100 * MIB, // so the most expensive action costs 11,000
         }))
+    }
+
+    async fn deposit(challenges: &Arc<Challenges>, saving_for: u64) -> Balance {
+        let c = challenges.issue();
+        let nonce = solve(&c);
+        challenges
+            .deposit(POOL, &c.challenge, nonce, saving_for, IP)
+            .await
+            .unwrap()
+    }
+
+    fn b(quota: u64, extra: u64) -> Balance {
+        Balance { quota, extra }
     }
 
     fn solve(c: &Challenge) -> u64 {
@@ -382,17 +472,12 @@ mod tests {
     #[tokio::test]
     async fn solved_puzzles_become_quota_to_spend() {
         let challenges = challenges(2500);
-        assert_eq!(challenges.quota(POOL), 0);
+        assert_eq!(challenges.balance(POOL), b(0, 0));
+        // Up to the maximum.
         for expected in [1000, 2000, 2500] {
-            let c = challenges.issue();
-            let nonce = solve(&c);
-            // Up to the maximum.
-            assert_eq!(
-                challenges.deposit(POOL, &c.challenge, nonce, IP).await,
-                Ok(expected)
-            );
+            assert_eq!(deposit(&challenges, 0).await, b(expected, 0));
         }
-        assert_eq!(challenges.spend(POOL, 1500), Ok(1000));
+        assert_eq!(challenges.spend(POOL, 1500), Ok(b(1000, 0)));
         assert_eq!(
             challenges.spend(POOL, 1500),
             Err(Short {
@@ -401,7 +486,7 @@ mod tests {
             })
         );
         challenges.refund(POOL, 100);
-        assert_eq!(challenges.quota(POOL), 1100);
+        assert_eq!(challenges.balance(POOL), b(1100, 0));
         // Another pool has nothing.
         assert!(
             challenges
@@ -417,12 +502,12 @@ mod tests {
         let nonce = solve(&c);
         assert!(
             challenges
-                .deposit(POOL, &c.challenge, nonce, IP)
+                .deposit(POOL, &c.challenge, nonce, 0, IP)
                 .await
                 .is_ok()
         );
         assert_eq!(
-            challenges.deposit(POOL, &c.challenge, nonce, IP).await,
+            challenges.deposit(POOL, &c.challenge, nonce, 0, IP).await,
             Err("the challenge was already used")
         );
 
@@ -438,42 +523,74 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            challenges.deposit(POOL, &c.challenge, wrong, IP).await,
+            challenges.deposit(POOL, &c.challenge, wrong, 0, IP).await,
             Err("wrong answer")
         );
         // A shortened signature.
         let (body, signature) = c.challenge.rsplit_once('.').unwrap();
         let short = format!("{body}.{}", &signature[..2]);
         assert_eq!(
-            challenges.deposit(POOL, &short, nonce, IP).await,
+            challenges.deposit(POOL, &short, nonce, 0, IP).await,
             Err("invalid challenge")
         );
         // Making it easier breaks the signature.
         let easier = c.challenge.replacen("1000.", "1.", 1);
         assert_eq!(
-            challenges.deposit(POOL, &easier, 0, IP).await,
+            challenges.deposit(POOL, &easier, 0, 0, IP).await,
             Err("invalid challenge")
         );
         // A challenge from another server (another secret).
         let other = self::challenges(1000).issue();
         let nonce = solve(&other);
         assert_eq!(
-            challenges.deposit(POOL, &other.challenge, nonce, IP).await,
+            challenges
+                .deposit(POOL, &other.challenge, nonce, 0, IP)
+                .await,
             Err("invalid challenge")
         );
+    }
+
+    #[tokio::test]
+    async fn quota_past_the_maximum_is_only_for_actions_that_cost_more() {
+        let challenges = challenges(2500);
+        // Without saving for anything, the overflow is lost.
+        for _ in 0..3 {
+            deposit(&challenges, 0).await;
+        }
+        assert_eq!(deposit(&challenges, 0).await, b(2500, 0));
+        // Saving for an upload of 4,000: extra up to what it costs, and a
+        // puzzle more.
+        assert_eq!(deposit(&challenges, 4000).await, b(2500, 1000));
+        assert_eq!(deposit(&challenges, 4000).await, b(2500, 2000));
+        assert_eq!(deposit(&challenges, 4000).await, b(2500, 2500));
+        assert_eq!(deposit(&challenges, 4000).await, b(2500, 2500));
+        // Things costing up to the maximum can't use the extra.
+        assert_eq!(challenges.spend(POOL, 500), Ok(b(2000, 2500)));
+        assert!(challenges.spend(POOL, 2100).is_err());
+        // The upload uses the extra first.
+        assert_eq!(challenges.spend(POOL, 4000), Ok(b(500, 0)));
+        assert!(challenges.spend(POOL, 4000).is_err());
+        // At most the most expensive action (11,000) can be saved for.
+        for _ in 0..14 {
+            deposit(&challenges, 1_000_000).await;
+        }
+        assert_eq!(challenges.balance(POOL), b(2500, 9500));
     }
 
     #[test]
     fn quota_slowly_fades() {
         let challenges = with_decay(100_000, 10.0);
-        let pool = Pool {
+        let start = Instant::now();
+        let mut pool = Pool {
             quota: 1000.0,
-            updated: Instant::now(),
+            extra: 2000.0,
+            updated: start,
         };
-        let later = |hours: u64| pool.updated + Duration::from_secs(hours * 3600);
-        assert_eq!(challenges.quota_at(&pool, later(0)).round(), 1000.0);
-        assert_eq!(challenges.quota_at(&pool, later(1)).round(), 900.0);
-        assert_eq!(challenges.quota_at(&pool, later(2)).round(), 810.0);
+        let later = |hours: u64| start + Duration::from_secs(hours * 3600);
+        challenges.fade(&mut pool, later(1));
+        assert_eq!((pool.quota.round(), pool.extra.round()), (900.0, 1800.0));
+        challenges.fade(&mut pool, later(2));
+        assert_eq!((pool.quota.round(), pool.extra.round()), (810.0, 1620.0));
     }
 
     #[test]
@@ -511,7 +628,7 @@ mod tests {
         let mut refused = false;
         for _ in 0..ANSWERS_PER_MINUTE + 50 {
             let c = challenges.issue();
-            if challenges.deposit(POOL, &c.challenge, 0, IP).await
+            if challenges.deposit(POOL, &c.challenge, 0, 0, IP).await
                 == Err("too many answers, try again in a minute")
             {
                 refused = true;
