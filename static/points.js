@@ -24,6 +24,8 @@ let points = 0;       // our idea of the pool's points; the server's word wins
 let maxPoints = 0;
 let costs = null;     // what things cost, from the server
 let filling = false;  // the background filling is running
+let earning = 0;      // puzzles being solved right now
+let earningPercent = 0; // of the current puzzle
 let fillSignal = null; // stops the filling when the connection ends
 
 const uploadCost = (bytes) => costs.upload + costs.upload_per_mb * Math.ceil(bytes / MIB);
@@ -37,12 +39,14 @@ function pointsOnWelcome(info, signal) {
   costs = info.costs;
   points = info.points;
   fillSignal = signal;
+  renderPoints();
   fillPool();
 }
 
 /** The server said how many points are left (after paying for something). */
 function setPoints(n) {
   points = n;
+  renderPoints();
   fillPool();
 }
 
@@ -54,23 +58,37 @@ async function refreshPoints(signal) {
     signal,
   });
   if (response.ok) points = (await response.json()).points;
+  renderPoints();
 }
 
 /** Solves one puzzle and deposits it; `onProgress` gets 0-99. */
 async function depositPuzzle(signal, urgent, onProgress) {
-  const response = await fetch("/api/points/challenge", { method: "POST", signal });
-  if (!response.ok) throw new Error((await response.text()) || `error ${response.status}`);
-  const challenge = await response.json();
-  const nonce = await solveChallenge(challenge, onProgress, signal, urgent);
-  const deposit = await fetch("/api/points/deposit", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pool: POOL_ID, challenge: challenge.challenge, nonce }),
-    signal,
-  });
-  if (!deposit.ok) throw new Error((await deposit.text()) || `error ${deposit.status}`);
-  points = (await deposit.json()).points;
-  return challenge.attempts;
+  earning++;
+  renderPoints();
+  try {
+    const response = await fetch("/api/points/challenge", { method: "POST", signal });
+    if (!response.ok) throw new Error((await response.text()) || `error ${response.status}`);
+    const challenge = await response.json();
+    const progress = (p) => {
+      earningPercent = p;
+      renderPoints();
+      onProgress?.(p);
+    };
+    const nonce = await solveChallenge(challenge, progress, signal, urgent);
+    const deposit = await fetch("/api/points/deposit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pool: POOL_ID, challenge: challenge.challenge, nonce }),
+      signal,
+    });
+    if (!deposit.ok) throw new Error((await deposit.text()) || `error ${deposit.status}`);
+    points = (await deposit.json()).points;
+    return challenge.attempts;
+  } finally {
+    earning--;
+    earningPercent = 0;
+    renderPoints();
+  }
 }
 
 /**
@@ -85,6 +103,7 @@ async function takePoints(cost, signal, { urgent = true, onProgress } = {}) {
   for (;;) {
     if (points >= cost) {
       points -= cost; // at once, so nothing else counts on the same points
+      renderPoints();
       fillPool();
       return;
     }
@@ -112,6 +131,35 @@ async function fillPool() {
     // Disconnected, or refused (e.g. too many answers): tried again later.
   } finally {
     filling = false;
+  }
+}
+
+/** Shows the pool at the bottom of the side panel. */
+function renderPoints() {
+  const panel = document.getElementById("points");
+  panel.hidden = !pointsOn;
+  if (!pointsOn) return;
+  const shown = Math.max(0, Math.floor(points));
+  document.getElementById("points-value").textContent = maxPoints
+    ? `${shown.toLocaleString()} / ${maxPoints.toLocaleString()}`
+    : shown.toLocaleString();
+  document.getElementById("points-fill").style.width = maxPoints
+    ? `${Math.min(100, (shown / maxPoints) * 100)}%`
+    : "0";
+  let note = "";
+  if (earning > 0) note = `earning… ${earningPercent}%`;
+  else if (maxPoints && shown + 1000 > maxPoints) note = "full";
+  document.getElementById("points-note").textContent = note;
+  if (costs) {
+    const n = (x) => x.toLocaleString();
+    panel.title =
+      "Joining a room, messages, uploads and downloads cost points. Your browser\n" +
+      "earns them by solving puzzles in the background, so they are ready when\n" +
+      `you need them. It can save up to ${n(maxPoints)}; saved points slowly fade.\n\n` +
+      `Joining a room: ${n(costs.join)}\n` +
+      `Message: ${n(costs.message)}\n` +
+      `Upload: ${n(costs.upload)} + ${n(costs.upload_per_mb)} per MB\n` +
+      `Download: ${n(costs.download)} + ${n(costs.download_per_mb)} per MB`;
   }
 }
 

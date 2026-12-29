@@ -103,18 +103,16 @@ function handle(msg) {
       // person's browser and not a script opening connections in bulk.
       const socket = ws;
       const signal = connection.signal;
-      setStatus("Checking your browser…");
+      setStatus("Joining…");
       (async () => {
         pointsOn = true;
         await refreshPoints(signal);
-        await takePoints(msg.cost, signal, {
-          onProgress: (p) => setStatus(`Checking your browser… ${p}%`),
-        });
+        await takePoints(msg.cost, signal); // progress shows in the points panel
         if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         socket.send(JSON.stringify({ type: "pay", pool: POOL_ID }));
         setStatus("Joining…");
       })().catch((e) => {
-        if (e.name !== "AbortError") setStatus(`Could not check your browser: ${e.message}`);
+        if (e.name !== "AbortError") setStatus(`Could not join: ${e.message}`);
       });
       break;
     }
@@ -424,7 +422,7 @@ function buildFile(file) {
 
   el.unlock = () => {
     el.unlocking = true;
-    size.textContent = `${formatSize(file.size)} · checking…`;
+    size.textContent = `${formatSize(file.size)} · loading…`;
     unlockFile(file)
       .then((url) => {
         size.textContent = formatSize(file.size);
@@ -701,10 +699,10 @@ async function uploadAttachment(a, file) {
   // request's size, a little more than the file's.
   const headers = { "X-Member-Token": myToken };
   a.abort = new AbortController();
-  a.status.textContent = "checking…";
+  a.status.textContent = "earning points…";
   try {
     await takePoints(uploadCost(file.size + 64 * 1024), a.abort.signal, {
-      onProgress: (p) => { a.status.textContent = `checking ${p}%`; },
+      onProgress: (p) => { a.status.textContent = `earning points ${p}%`; },
     });
   } catch (e) {
     if (!a.removed) attachmentFailed(a, e.message);
