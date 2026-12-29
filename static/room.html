@@ -11,6 +11,8 @@
     <a href="/" class="logo">discord2</a>
     <span id="room-title"></span>
     <span id="status"></span>
+    <button id="change-room" class="secondary">Change room</button>
+    <button id="create-room" class="secondary">Create room</button>
     <button id="share-screen">Share screen</button>
     <button id="change-name" class="secondary">Change name</button>
     <button id="copy-link">Copy invite link</button>
@@ -48,6 +50,32 @@
     </form>
   </dialog>
 
+  <dialog id="create-dialog">
+    <form id="create-form">
+      <h2>Create room</h2>
+      <input id="create-input" placeholder="room-name" maxlength="64" required>
+      <p class="hint">Anyone who knows the name can join.</p>
+      <p id="create-error" class="error" hidden>Use only letters, digits, "-" and "_" (up to 64).</p>
+      <div class="dialog-buttons">
+        <button type="button" class="cancel secondary">Cancel</button>
+        <button type="submit">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="join-dialog">
+    <form id="join-form">
+      <h2>Change room</h2>
+      <input id="join-input" placeholder="Room link or name" required>
+      <p id="join-error" class="error" hidden>Not a valid room link or name.</p>
+      <div class="dialog-buttons">
+        <button type="button" class="cancel secondary">Cancel</button>
+        <button type="submit">Join</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/static/rooms.js"></script>
   <script src="/static/zip.js"></script>
   <script src="/static/screen.js"></script>
   <script src="/static/room.js"></script>

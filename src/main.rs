@@ -14,10 +14,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use tower_http::{
-    services::{ServeDir, ServeFile},
-    trace::TraceLayer,
-};
+use tower_http::{services::ServeDir, trace::TraceLayer};
 
 const STATIC_DIR: &str = "static";
 
@@ -140,9 +137,13 @@ async fn main() -> ExitCode {
     // The multipart body is a little larger than the file itself.
     let upload_body_limit = (state.max_upload_bytes + 64 * 1024) as usize;
 
+    let default_room_url = format!("/r/{}", config.rooms.default);
     let app = Router::new()
-        // Landing page: create or join a room.
-        .route_service("/", ServeFile::new(format!("{STATIC_DIR}/index.html")))
+        // The site itself opens the default room.
+        .route(
+            "/",
+            get(move || async move { Redirect::to(&default_room_url) }),
+        )
         // Any room is reachable by URL; it is created the moment someone opens it.
         .route("/r/{room}", get(room_page))
         // A bare /r/ has no room name; send the user back to the landing page.

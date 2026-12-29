@@ -63,6 +63,13 @@ const SETTINGS: &[Setting] = &[
 runs on the same machine)."#,
     },
     Setting {
+        section: "rooms",
+        key: "default",
+        default: r#""general""#,
+        about: r#"The room people are sent to when they open the site without a room
+in the address. Letters, digits, "-" and "_", up to 64 characters."#,
+    },
+    Setting {
         section: "chat",
         key: "max_message_chars",
         default: "2000",
@@ -188,6 +195,7 @@ fn defaults_file() -> String {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
+    pub rooms: RoomsConfig,
     pub chat: ChatConfig,
     pub uploads: UploadsConfig,
     pub storage: StorageConfig,
@@ -205,6 +213,12 @@ pub struct WebrtcConfig {
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub bind: SocketAddr,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomsConfig {
+    pub default: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -435,6 +449,12 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
 
     let config: Config = toml_edit::de::from_document(values).map_err(|e| e.to_string())?;
 
+    if !crate::is_valid_room_name(&config.rooms.default) {
+        return Err(format!(
+            "rooms.default {:?} is not a valid room name: use letters, digits, \"-\" and \"_\" (1-64)",
+            config.rooms.default
+        ));
+    }
     if !(1..=100_000).contains(&config.chat.max_message_chars) {
         return Err("chat.max_message_chars must be between 1 and 100000".into());
     }
@@ -597,6 +617,8 @@ mod tests {
         assert!(check("storage.cleanup_start_percent = 101").contains("cleanup_start_percent"));
         assert!(check("storage.cleanup_target_percent = 80").contains("lower than"));
         assert!(check("chat.keep_days = -1").contains("keep_days"));
+        assert!(check("rooms.default = \"has space\"").contains("rooms.default"));
+        assert!(check("rooms.default = \"\"").contains("rooms.default"));
         resolve(&doc("webrtc.stun_servers = []")).unwrap();
         resolve(&doc("chat.keep_days = 0\nuploads.keep_days = 0")).unwrap();
     }
