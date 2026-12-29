@@ -211,20 +211,17 @@ function renderQuota() {
   }
   if (extra >= 1 && savingFor === 0) note.textContent += `${note.textContent ? " · " : ""}+${n(extra)} for big files`;
   note.title = savingFor > 0 || extra >= 1
-    ? "A file that costs more than the maximum is saved up for past it.\n" +
-      "That extra quota only pays for such files, and slowly fades."
-    : full
-      ? `Full: within ${PUZZLE_QUOTA.toLocaleString()} of the maximum (past the mark on the bar).\n` +
-        "Quota is topped up a puzzle at a time, and saved quota slowly fades."
-      : "";
+    ? "A big file can cost more than the bar holds, so for one it keeps\n" +
+      "filling past the bar. That extra only pays for big files, and slowly fades."
+    : "";
   if (costs) {
     panel.title =
       "Joining a room, messages, uploads and downloads cost quota. This keeps\n" +
       "the server from being flooded.\n\n" +
       "Your browser fills it by solving puzzles in the background, so it is\n" +
-      `ready when you need it. It can save up to ${n(maxQuota)}; saved quota\n` +
-      "slowly fades. A file that costs more is saved up for when you send or\n" +
-      "open it.\n\n" +
+      "ready when you need it. Saved quota slowly fades.\n\n" +
+      "A big file can cost more than the bar holds: sending or opening one\n" +
+      "then waits while it keeps filling past the bar, until there is enough.\n\n" +
       `Joining a room: ${n(costs.join)}\n` +
       `Message: ${n(costs.message)}\n` +
       `Upload: ${n(costs.upload)} + ${n(costs.upload_per_mb)} per MB\n` +
