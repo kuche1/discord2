@@ -1,6 +1,5 @@
 # TODO
 
-- load older messages when scrolling up (next step after chat history)
 - folder upload: the browser zips the folder (keeping its structure) and uploads it as one .zip (drag & drop a folder, plus a "pick folder" option)
 - uploaded files: automatic cleanup of old files and a limit on total disk space used
 - speed limits (per client and server-wide) for all network traffic, implemented in our server

@@ -62,6 +62,13 @@ pub struct StoredMessage {
     pub body: MessageBody,
 }
 
+/// A slice of a room's history, oldest first.
+pub struct Page {
+    pub messages: Vec<StoredMessage>,
+    /// Whether there are older messages than these.
+    pub more: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MessageBody {
@@ -173,22 +180,27 @@ impl Db {
         .optional()
     }
 
-    /// The newest `limit` messages of a room, oldest first.
-    pub fn recent_messages(
+    /// Up to `limit` messages of a room, oldest first: the newest ones, or
+    /// with `before`, the newest ones older than that message id. Also says
+    /// whether there are even older messages.
+    pub fn messages_before(
         &self,
         room: &str,
+        before: Option<i64>,
         limit: usize,
-    ) -> rusqlite::Result<Vec<StoredMessage>> {
+    ) -> rusqlite::Result<Page> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare_cached(
             "SELECT m.id, m.sent_at, m.author_name, m.text, f.id, f.name, f.size, f.mime
              FROM messages m LEFT JOIN files f ON f.id = m.file_id
-             WHERE m.room = ?1
+             WHERE m.room = ?1 AND m.id < ?2
              ORDER BY m.id DESC
-             LIMIT ?2",
+             LIMIT ?3",
         )?;
+        // One extra row tells whether there is more.
+        let before = before.unwrap_or(i64::MAX);
         let mut messages = stmt
-            .query_map(params![room, limit as i64], |row| {
+            .query_map(params![room, before, limit as i64 + 1], |row| {
                 let body = match row.get::<_, Option<String>>(4)? {
                     Some(file_id) => MessageBody::File {
                         file: file_info(
@@ -210,8 +222,10 @@ impl Db {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = messages.len() > limit;
+        messages.truncate(limit);
         messages.reverse();
-        Ok(messages)
+        Ok(Page { messages, more })
     }
 }
 
@@ -235,23 +249,37 @@ mod tests {
         let shared = db.add_file("a", "bob", &file, 3).unwrap();
         db.add_chat("a", "alice", "three", 4).unwrap();
 
-        let all: Vec<_> = db.recent_messages("a", 50).unwrap();
-        assert_eq!(
-            all.iter().map(text_of).collect::<Vec<_>>(),
-            ["one", "cat.png", "three"]
-        );
-        assert_eq!(all[1].id, shared.id);
-        assert_eq!(all[1].author, "bob");
+        let all = db.messages_before("a", None, 50).unwrap();
+        let texts = |page: &Page| {
+            page.messages
+                .iter()
+                .map(text_of)
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&all), ["one", "cat.png", "three"]);
+        assert!(!all.more);
+        assert_eq!(all.messages[1].id, shared.id);
+        assert_eq!(all.messages[1].author, "bob");
 
-        let last_two = db.recent_messages("a", 2).unwrap();
-        assert_eq!(
-            last_two.iter().map(text_of).collect::<Vec<_>>(),
-            ["cat.png", "three"]
-        );
+        let last_two = db.messages_before("a", None, 2).unwrap();
+        assert_eq!(texts(&last_two), ["cat.png", "three"]);
+        assert!(last_two.more);
+
+        let older = db
+            .messages_before("a", Some(last_two.messages[0].id), 2)
+            .unwrap();
+        assert_eq!(texts(&older), ["one"]);
+        assert!(!older.more);
 
         assert_eq!(db.file(&file.id).unwrap().unwrap().size, 5000);
         assert!(db.file("nope").unwrap().is_none());
-        assert!(db.recent_messages("empty", 50).unwrap().is_empty());
+        assert!(
+            db.messages_before("empty", None, 50)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
     }
 
     #[test]
@@ -277,7 +305,10 @@ mod tests {
             .add_chat("a", "x", "kept", 1)
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(text_of(&db.recent_messages("a", 10).unwrap()[0]), "kept");
+        assert_eq!(
+            text_of(&db.messages_before("a", None, 10).unwrap().messages[0]),
+            "kept"
+        );
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     AppState,
-    db::{Db, StoredMessage},
+    db::{Db, Page, StoredMessage},
     files::FileInfo,
     is_valid_room_name,
 };
@@ -42,6 +42,8 @@ pub type MemberId = u64;
 const MAX_NAME_CHARS: usize = 32;
 /// How many of the newest messages a member gets when joining.
 const HISTORY_ON_JOIN: usize = 50;
+/// How many older messages are sent per "load more" request.
+const HISTORY_PAGE: usize = 50;
 /// Large enough for WebRTC session descriptions, which can be several KiB.
 /// Raised automatically if the chat message limit needs more.
 const MIN_WS_MESSAGE_BYTES: usize = 64 * 1024;
@@ -106,6 +108,8 @@ enum ServerMsg<'a> {
         members: Vec<MemberState>,
         /// The newest messages of the room, oldest first.
         history: Vec<StoredMessage>,
+        /// Whether the room has older messages than `history`.
+        history_more: bool,
         max_message_chars: usize,
         max_upload_bytes: u64,
         stun_servers: &'a [String],
@@ -115,6 +119,13 @@ enum ServerMsg<'a> {
     },
     Left {
         id: MemberId,
+    },
+    /// Older messages, in answer to a history request; oldest first.
+    History {
+        before: i64,
+        messages: Vec<StoredMessage>,
+        /// Whether there are even older messages.
+        more: bool,
     },
     /// A new chat message or shared file, already stored.
     Message {
@@ -143,6 +154,10 @@ enum ServerMsg<'a> {
 enum ClientMsg {
     Chat {
         text: String,
+    },
+    /// Send me the messages older than message id `before`.
+    History {
+        before: i64,
     },
     /// I started or stopped sharing my screen.
     Sharing {
@@ -235,16 +250,20 @@ impl Rooms {
         members.sort_by_key(|m| m.id);
         let history = self
             .db
-            .recent_messages(room_name, HISTORY_ON_JOIN)
+            .messages_before(room_name, None, HISTORY_ON_JOIN)
             .unwrap_or_else(|e| {
                 tracing::error!(room = room_name, "failed to load history: {e}");
-                Vec::new()
+                Page {
+                    messages: Vec::new(),
+                    more: false,
+                }
             });
         let welcome = ServerMsg::Welcome {
             you: &me,
             token: &token,
             members,
-            history,
+            history: history.messages,
+            history_more: history.more,
             max_message_chars: self.max_message_chars,
             max_upload_bytes: settings.max_upload_bytes,
             stun_servers: settings.stun_servers,
@@ -351,6 +370,26 @@ impl Rooms {
                     },
                     None,
                 );
+            }
+            ClientMsg::History { before } => {
+                let page = match self
+                    .db
+                    .messages_before(room_name, Some(before), HISTORY_PAGE)
+                {
+                    Ok(page) => page,
+                    Err(e) => {
+                        tracing::error!(room = room_name, "failed to load history: {e}");
+                        return reply_error(room, "could not load older messages");
+                    }
+                };
+                if let Some(m) = room.members.get(&me.id) {
+                    let msg = ServerMsg::History {
+                        before,
+                        messages: page.messages,
+                        more: page.more,
+                    };
+                    m.send(me.id, encode(&msg));
+                }
             }
             ClientMsg::Sharing { active } => {
                 let Some(member) = room.members.get_mut(&me.id) else {

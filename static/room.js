@@ -14,6 +14,9 @@ let myId = null;
 let myToken = null;        // secret for uploads, given by the server on join
 let maxUploadBytes = 0;
 let lastMessageId = 0;     // newest stored message shown, to skip repeats after a reconnect
+let oldestMessageId = null; // oldest stored message shown, for loading older ones
+let hasOlder = false;       // the server has messages older than oldestMessageId
+let loadingOlder = false;   // a history request is on its way
 const members = new Map(); // id -> { id, name, sharing }
 
 $("room-title").textContent = "#" + room;
@@ -89,9 +92,24 @@ function handle(msg) {
       for (const m of msg.members) members.set(m.id, m);
       renderMembers();
       screenOnWelcome(msg.stun_servers);
+      loadingOlder = false;
+      if (oldestMessageId === null) {
+        // Nothing shown yet: this is the start of the visible history.
+        hasOlder = msg.history_more;
+        if (!hasOlder) showBeginning();
+      }
       // On a reconnect, only show what was sent while we were away.
       for (const m of msg.history) if (m.id > lastMessageId) addMessage(m, null);
       addSystemLine(`You joined as ${msg.you.name}`);
+      loadOlderIfNeeded();
+      break;
+    case "history":
+      if (msg.before !== oldestMessageId) break; // an answer to an old request
+      loadingOlder = false;
+      prependMessages(msg.messages);
+      hasOlder = msg.more;
+      if (!hasOlder) showBeginning();
+      loadOlderIfNeeded();
       break;
     case "joined":
       members.set(msg.member.id, { ...msg.member, sharing: false });
@@ -145,6 +163,9 @@ function appendMessage(li) {
   const stick = isScrolledToBottom();
   messagesEl.appendChild(li);
   if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
+  // Images and videos grow once loaded; stay at the bottom if we were there.
+  const media = li.querySelector(".media");
+  if (media && stick) onMediaSized(media, () => { messagesEl.scrollTop = messagesEl.scrollHeight; });
 }
 
 function addSystemLine(text) {
@@ -155,13 +176,62 @@ function addSystemLine(text) {
 }
 
 /**
- * Shows a stored message. `authorMember` is the sender's connection id for
- * live messages (to highlight my own), or null for history.
+ * Shows a new stored message at the bottom. `authorMember` is the sender's
+ * connection id for live messages (to highlight my own), or null for history.
  */
 function addMessage(message, authorMember) {
   lastMessageId = Math.max(lastMessageId, message.id);
-  if (message.kind === "chat") addChatLine(message, authorMember);
-  else if (message.kind === "file") addFileLine(message, authorMember);
+  if (oldestMessageId === null) oldestMessageId = message.id;
+  appendMessage(buildMessage(message, authorMember));
+}
+
+/** Shows older messages (oldest first) above the ones already shown. */
+function prependMessages(messages) {
+  if (messages.length === 0) return;
+  oldestMessageId = messages[0].id;
+  const items = messages.map((m) => buildMessage(m, null));
+
+  // Keep what the user is looking at in place while content is added above.
+  const heightBefore = messagesEl.scrollHeight;
+  const first = messagesEl.querySelector("li:not(.beginning)");
+  for (const li of items) messagesEl.insertBefore(li, first);
+  messagesEl.scrollTop += messagesEl.scrollHeight - heightBefore;
+
+  // Media above the view grows when it loads; shift by the same amount.
+  for (const li of items) {
+    const media = li.querySelector(".media");
+    if (!media) continue;
+    const height = li.offsetHeight;
+    onMediaSized(media, () => {
+      if (li.offsetTop < messagesEl.scrollTop) messagesEl.scrollTop += li.offsetHeight - height;
+    });
+  }
+}
+
+function onMediaSized(media, callback) {
+  media.addEventListener(media.tagName === "IMG" ? "load" : "loadedmetadata", callback, { once: true });
+}
+
+/** Asks for older messages when the user is near the top (or the list is short). */
+function loadOlderIfNeeded() {
+  if (!hasOlder || loadingOlder || oldestMessageId === null) return;
+  if (messagesEl.scrollTop > 300 && messagesEl.scrollHeight > messagesEl.clientHeight + 300) return;
+  loadingOlder = send({ type: "history", before: oldestMessageId });
+}
+
+messagesEl.addEventListener("scroll", loadOlderIfNeeded);
+
+function showBeginning() {
+  if (messagesEl.querySelector(".beginning")) return;
+  const li = document.createElement("li");
+  li.className = "system beginning";
+  li.textContent = `This is the beginning of #${room}`;
+  messagesEl.prepend(li);
+}
+
+function buildMessage(message, authorMember) {
+  if (message.kind === "file") return buildFileLine(message, authorMember);
+  return buildChatLine(message, authorMember);
 }
 
 /** Creates a message item with the author and time line filled in. */
@@ -190,20 +260,17 @@ function formatTime(ms) {
   return date.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + time;
 }
 
-function addChatLine({ author, text, sent_at }, authorMember) {
+function buildChatLine({ author, text, sent_at }, authorMember) {
   const li = messageItem(author, authorMember, sent_at);
   const body = document.createElement("div");
   body.className = "text";
   body.textContent = text; // textContent, never innerHTML: no HTML injection
   li.append(body);
-  appendMessage(li);
+  return li;
 }
 
-function addFileLine({ author, file, sent_at }, authorMember) {
+function buildFileLine({ author, file, sent_at }, authorMember) {
   const li = messageItem(author, authorMember, sent_at);
-  const stick = isScrolledToBottom();
-  // Media changes height once it loads; stay at the bottom if we were there.
-  const keepScrolled = () => { if (stick) messagesEl.scrollTop = messagesEl.scrollHeight; };
 
   if (file.kind === "image") {
     const link = document.createElement("a");
@@ -213,7 +280,6 @@ function addFileLine({ author, file, sent_at }, authorMember) {
     img.src = file.url;
     img.alt = file.name;
     img.className = "media";
-    img.onload = keepScrolled;
     link.append(img);
     li.append(link);
   } else if (file.kind === "video" || file.kind === "audio") {
@@ -222,7 +288,6 @@ function addFileLine({ author, file, sent_at }, authorMember) {
     media.controls = true;
     media.preload = "metadata";
     media.className = "media";
-    media.onloadedmetadata = keepScrolled;
     li.append(media);
   }
 
@@ -238,8 +303,7 @@ function addFileLine({ author, file, sent_at }, authorMember) {
   size.textContent = formatSize(file.size);
   card.append(link, size);
   li.append(card);
-
-  appendMessage(li);
+  return li;
 }
 
 function formatSize(bytes) {
