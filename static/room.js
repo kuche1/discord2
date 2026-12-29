@@ -165,7 +165,7 @@ function handle(msg) {
       loadOlderIfNeeded();
       break;
     case "joined":
-      members.set(msg.member.id, { ...msg.member, sharing: false, voice: { active: false, muted: false } });
+      members.set(msg.member.id, { ...msg.member, sharing: false, voice: { active: false, muted: false, no_mic: false } });
       renderMembers();
       addSystemLine(`${msg.member.name} joined`);
       break;
@@ -193,7 +193,7 @@ function handle(msg) {
       const m = members.get(msg.id);
       if (!m) break;
       const wasActive = m.voice.active;
-      m.voice = { active: msg.active, muted: msg.muted };
+      m.voice = { active: msg.active, muted: msg.muted, no_mic: msg.no_mic };
       renderMembers();
       voiceOnVoice(msg.id, msg.active);
       if (msg.id !== myId && wasActive !== msg.active) {
@@ -542,10 +542,17 @@ function renderMembers() {
     ...[...members.values()].map((m) => {
       const li = document.createElement("li");
       li.dataset.id = m.id;
-      const voice = m.voice?.active ? (m.voice.muted ? " 🔇" : " 🎤") : "";
-      li.textContent = m.name + (m.id === myId ? " (you)" : "") + voice + (m.sharing ? " 🖥" : "");
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = m.name + (m.id === myId ? " (you)" : "");
+      li.append(name);
+      if (m.voice?.active) li.append(voiceIcon(m.voice));
+      if (m.sharing) li.append(" 🖥");
       const notes = [];
-      if (m.voice?.active) notes.push(m.voice.muted ? "In voice chat (muted)" : "In voice chat");
+      if (m.voice?.active) {
+        notes.push(m.voice.no_mic ? "In voice chat, listening only (no microphone)"
+          : m.voice.muted ? "In voice chat, muted" : "In voice chat");
+      }
       if (m.sharing) notes.push("Sharing their screen");
       if (canSetVolume(m)) {
         const volume = Math.round(volumeOf(m.id) * 100);
@@ -553,7 +560,7 @@ function renderMembers() {
         li.classList.add("adjustable");
         li.onclick = () => toggleVolumeControl(m.id);
         if (volumeOpenFor === m.id) li.append(volumeControl(m.id));
-        else if (volume !== 100) li.textContent += ` ${volume}%`;
+        else if (volume !== 100) li.append(` ${volume}%`);
       }
       li.title = notes.join(", ");
       if (speaking.has(m.id)) li.classList.add("speaking");

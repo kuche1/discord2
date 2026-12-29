@@ -104,11 +104,13 @@ pub struct MemberInfo {
     pub pool: Option<String>,
 }
 
-/// Whether a member is in the room's voice chat, and muted there.
+/// Whether a member is in the room's voice chat, muted there, or only
+/// listening (joined without a microphone).
 #[derive(Clone, Copy, Default, PartialEq, Serialize)]
 struct Voice {
     active: bool,
     muted: bool,
+    no_mic: bool,
 }
 
 /// A member as listed in the welcome message.
@@ -188,8 +190,8 @@ enum ServerMsg<'a> {
     /// A member joined or left voice chat, or (un)muted.
     Voice {
         id: MemberId,
-        active: bool,
-        muted: bool,
+        #[serde(flatten)]
+        voice: Voice,
     },
     /// A WebRTC setup message from another member, passed on unchanged.
     Signal {
@@ -254,8 +256,13 @@ enum ClientMsg {
     Discard { file: String },
     /// I started or stopped sharing my screen.
     Sharing { active: bool },
-    /// I joined or left voice chat, or (un)muted.
-    Voice { active: bool, muted: bool },
+    /// I joined or left voice chat, or (un)muted. `no_mic`: listening only.
+    Voice {
+        active: bool,
+        muted: bool,
+        #[serde(default)]
+        no_mic: bool,
+    },
     /// Pass `data` on to member `to` in the same room.
     Signal {
         to: MemberId,
@@ -621,13 +628,18 @@ impl Rooms {
                 tracing::info!(room = room_name, member = me.id, active, "screen sharing");
                 room.broadcast(&ServerMsg::Sharing { id: me.id, active }, None);
             }
-            ClientMsg::Voice { active, muted } => {
+            ClientMsg::Voice {
+                active,
+                muted,
+                no_mic,
+            } => {
                 let Some(member) = room.members.get_mut(&me.id) else {
                     return;
                 };
                 let voice = Voice {
                     active,
-                    muted: active && muted,
+                    muted: active && (muted || no_mic),
+                    no_mic: active && no_mic,
                 };
                 if member.voice == voice {
                     return;
@@ -636,11 +648,7 @@ impl Rooms {
                     tracing::info!(room = room_name, member = me.id, active, "voice chat");
                 }
                 member.voice = voice;
-                let msg = ServerMsg::Voice {
-                    id: me.id,
-                    active: voice.active,
-                    muted: voice.muted,
-                };
+                let msg = ServerMsg::Voice { id: me.id, voice };
                 room.broadcast(&msg, None);
             }
             ClientMsg::Signal { to, data } => {

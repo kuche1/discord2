@@ -176,6 +176,20 @@ aside h2 {
 #members { list-style: none; margin: 0; padding: 0; }
 #members li { padding: 4px 0 4px 8px; border-left: 3px solid transparent; }
 #members li.speaking { border-left-color: #23a55a; color: #23a55a; }
+
+/* Voice icons: microphone, muted (struck through, red), listening only. */
+.icon { width: 16px; height: 16px; vertical-align: -3px; margin-left: 6px; }
+.icon.mic, .icon.listening { color: var(--muted); }
+.icon.mic-muted { color: #f23f43; }
+.icon .strike { stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; }
+.icon .strike-gap { stroke: var(--panel); stroke-width: 5.5; stroke-linecap: round; }
+#members li.speaking .icon.mic { color: #23a55a; }
+button .icon { margin: 0 6px 0 0; }
+button .icon.mic, button .icon.mic-muted { color: inherit; }
+button.danger .icon .strike-gap { stroke: #da373c; }
+#mute { display: inline-flex; align-items: center; }
+#mute[hidden] { display: none; }
+
 #members li.adjustable { cursor: pointer; }
 #members li.adjustable:hover { background: rgba(255, 255, 255, 0.04); }
 #members .volume {
