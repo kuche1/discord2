@@ -5,7 +5,6 @@ const $ = (id) => document.getElementById(id);
 
 const messagesEl = $("messages");
 const membersEl = $("members");
-const statusEl = $("status");
 const input = $("message-input");
 
 let nickname = localStorage.getItem("nickname") || "";
@@ -65,7 +64,7 @@ function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const url = `${proto}//${location.host}/api/rooms/${encodeURIComponent(room)}/ws` +
               `?name=${encodeURIComponent(nickname)}`;
-  setStatus("Connecting…");
+  showJoining(everJoined ? "Reconnecting…" : "Joining…");
   const socket = new WebSocket(url);
   ws = socket;
 
@@ -79,10 +78,10 @@ function connect() {
     screenOnDisconnect();
     voiceOnDisconnect();
     if (notLetIn) {
-      setStatus(`Not let in: ${notLetIn}. Trying again in 30 s…`);
+      showJoining(`Couldn't join: ${notLetIn}. Trying again in 30 seconds…`, { failed: true });
       reconnectTimer = setTimeout(connect, 30000);
     } else {
-      setStatus("Disconnected, reconnecting…");
+      showJoining("Connection lost, reconnecting…");
       reconnectTimer = setTimeout(connect, 2000);
     }
   };
@@ -103,16 +102,17 @@ function handle(msg) {
       // person's browser and not a script opening connections in bulk.
       const socket = ws;
       const signal = connection.signal;
-      setStatus("Joining…");
       (async () => {
         quotaOn = true;
         await refreshQuota(signal);
-        await takeQuota(msg.cost, signal); // progress shows in the quota panel
+        await takeQuota(msg.cost, signal, {
+          onProgress: (p) => showJoining(`Filling quota… ${p}%`, { progress: p }),
+        });
         if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         socket.send(JSON.stringify({ type: "pay", pool: POOL_ID }));
-        setStatus("Joining…");
+        showJoining(everJoined ? "Reconnecting…" : "Joining…");
       })().catch((e) => {
-        if (e.name !== "AbortError") setStatus(`Could not join: ${e.message}`);
+        if (e.name !== "AbortError") showJoining(`Couldn't join: ${e.message}`, { failed: true });
       });
       break;
     }
@@ -124,7 +124,8 @@ function handle(msg) {
       break;
     case "welcome":
       joined = true;
-      setStatus("");
+      everJoined = true;
+      hideJoining();
       quotaOnWelcome(msg.quota, connection.signal);
       retryFileUnlocks();
       myId = msg.you.id;
@@ -240,8 +241,27 @@ function iceServersFrom(welcome) {
   return [stun, turn];
 }
 
-function setStatus(text) {
-  statusEl.textContent = text;
+// ------------------------------------------------------------ joining
+
+let everJoined = false; // the room has been shown: later joins are reconnects
+const joiningEl = $("joining");
+$("joining-room").textContent = "#" + room;
+
+/**
+ * Covers the page (or, after the first join, the chat, dimmed) with a card
+ * saying what's happening; `progress` (0-100) shows a bar.
+ */
+function showJoining(text, { progress = null, failed = false } = {}) {
+  joiningEl.classList.remove("gone");
+  joiningEl.classList.toggle("over-content", everJoined);
+  joiningEl.classList.toggle("failed", failed);
+  $("joining-text").textContent = text;
+  joiningEl.querySelector(".joining-bar").hidden = progress === null;
+  if (progress !== null) $("joining-fill").style.width = `${progress}%`;
+}
+
+function hideJoining() {
+  joiningEl.classList.add("gone");
 }
 
 function isScrolledToBottom() {

@@ -55,7 +55,50 @@ body.room header {
 }
 .logo { color: var(--text); font-weight: bold; text-decoration: none; }
 #room-title { flex: 1; color: var(--muted); }
-#status { color: #f0b232; }
+/* The joining screen (see showJoining in room.js). */
+#joining {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  background: var(--panel-2);
+  transition: opacity 0.25s, visibility 0.25s;
+}
+/* Reconnecting: the chat stays visible behind it. */
+#joining.over-content {
+  background: rgba(30, 31, 34, 0.6);
+  backdrop-filter: blur(2px);
+}
+#joining.gone { opacity: 0; visibility: hidden; }
+.joining-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  min-width: 260px;
+  padding: 28px 32px;
+  background: var(--panel);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  text-align: center;
+}
+#joining-room { font-size: 20px; font-weight: 700; color: #f2f3f5; }
+#joining-text { color: var(--muted); max-width: 320px; }
+#joining.failed #joining-text { color: #f23f43; }
+#joining.failed .spinner { display: none; }
+.spinner {
+  width: 32px;
+  height: 32px;
+  border: 3px solid #1e1f22;
+  border-top-color: #5865f2;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.joining-bar { width: 200px; height: 6px; background: #1e1f22; border-radius: 3px; overflow: hidden; }
+.joining-bar[hidden] { display: none; }
+#joining-fill { height: 100%; width: 0; background: #5865f2; transition: width 0.2s; }
 button.secondary { background: #4e5058; }
 
 .layout {

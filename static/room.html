@@ -7,10 +7,18 @@
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body class="room">
+  <!-- Covers the page until the room is loaded, and the chat while reconnecting. -->
+  <div id="joining">
+    <div class="joining-card">
+      <div class="spinner"></div>
+      <div id="joining-room"></div>
+      <div id="joining-text">Joining…</div>
+      <div class="joining-bar" hidden><div id="joining-fill"></div></div>
+    </div>
+  </div>
   <header>
     <a href="/" class="logo">discord2</a>
     <span id="room-title"></span>
-    <span id="status"></span>
     <button id="change-room" class="secondary">Change room</button>
     <button id="create-room" class="secondary">Create room</button>
     <button id="voice">Join voice</button>
