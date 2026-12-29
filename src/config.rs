@@ -83,29 +83,31 @@ at the end (X-Forwarded-For, used by most proxies), or a single address
     Setting {
         section: "network",
         key: "client_upload_kib_s",
-        default: "10240",
+        default: "5120",
         about: "Speed limits for all traffic through the server (pages, chat, uploads,
-downloads), in KiB per second; 0 = no limit. Voice and screen sharing
-go directly between browsers and are not limited.
+downloads, TURN relays), in KiB per second (1 KiB = 1024 bytes);
+0 = no limit. Voice and screen sharing usually go directly between
+browsers and are not limited; only calls relayed through the built-in
+TURN server (see turn.enabled) are.
 
 Most each client (IP address) may send to the server.",
     },
     Setting {
         section: "network",
         key: "client_download_kib_s",
-        default: "10240",
+        default: "5120",
         about: "Most the server sends to each client (IP address).",
     },
     Setting {
         section: "network",
         key: "server_upload_kib_s",
-        default: "102400",
+        default: "51200",
         about: "Most all clients together may send to the server.",
     },
     Setting {
         section: "network",
         key: "server_download_kib_s",
-        default: "102400",
+        default: "51200",
         about: "Most the server sends to all clients together.",
     },
     Setting {
