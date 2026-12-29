@@ -1,13 +1,15 @@
+mod files;
 mod room;
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     extract::Path,
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
 };
 use tower_http::{
     services::{ServeDir, ServeFile},
@@ -15,6 +17,15 @@ use tower_http::{
 };
 
 const STATIC_DIR: &str = "static";
+
+/// State shared by every request handler.
+pub struct AppState {
+    pub rooms: room::Rooms,
+    /// Where uploaded files are stored.
+    pub upload_dir: PathBuf,
+    /// Largest file a user may upload, in bytes.
+    pub max_upload_bytes: u64,
+}
 
 #[tokio::main]
 async fn main() {
@@ -30,6 +41,24 @@ async fn main() {
         .parse()
         .expect("BIND must be a valid socket address, e.g. 0.0.0.0:8080");
 
+    let upload_dir =
+        PathBuf::from(std::env::var("UPLOAD_DIR").unwrap_or_else(|_| "uploads".into()));
+    let max_upload_mb: u64 = std::env::var("MAX_UPLOAD_MB")
+        .unwrap_or_else(|_| "100".into())
+        .parse()
+        .expect("MAX_UPLOAD_MB must be a whole number");
+    tokio::fs::create_dir_all(&upload_dir)
+        .await
+        .expect("could not create the upload directory");
+
+    let state = Arc::new(AppState {
+        rooms: room::Rooms::default(),
+        upload_dir,
+        max_upload_bytes: max_upload_mb * 1024 * 1024,
+    });
+    // The multipart body is a little larger than the file itself.
+    let upload_body_limit = (state.max_upload_bytes + 64 * 1024) as usize;
+
     let app = Router::new()
         // Landing page: create or join a room.
         .route_service("/", ServeFile::new(format!("{STATIC_DIR}/index.html")))
@@ -39,13 +68,19 @@ async fn main() {
         .route("/r/", get(|| async { Redirect::to("/") }))
         // Live connection for chat and presence.
         .route("/api/rooms/{room}/ws", get(room::ws_handler))
+        // File upload (by a connected member) and download (by anyone with the link).
+        .route(
+            "/api/rooms/{room}/files",
+            post(files::upload).layer(DefaultBodyLimit::max(upload_body_limit)),
+        )
+        .route("/files/{id}/{name}", get(files::download))
         // CSS, JS and other assets.
         .nest_service("/static", ServeDir::new(STATIC_DIR))
         .layer(TraceLayer::new_for_http())
-        .with_state(Arc::new(room::AppState::default()));
+        .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    tracing::info!("listening on http://{addr}");
+    tracing::info!("listening on http://{addr} (max upload {max_upload_mb} MiB)");
     axum::serve(listener, app).await.unwrap();
 }
 

@@ -11,6 +11,8 @@ const input = $("message-input");
 let nickname = localStorage.getItem("nickname") || "";
 let ws = null;
 let myId = null;
+let myToken = null;        // secret for uploads, given by the server on join
+let maxUploadBytes = 0;
 const members = new Map(); // id -> { id, name }
 
 $("room-title").textContent = "#" + room;
@@ -78,6 +80,8 @@ function handle(msg) {
   switch (msg.type) {
     case "welcome":
       myId = msg.you.id;
+      myToken = msg.token;
+      maxUploadBytes = msg.max_upload_bytes;
       members.clear();
       for (const m of msg.members) members.set(m.id, m);
       renderMembers();
@@ -97,6 +101,9 @@ function handle(msg) {
     }
     case "chat":
       addChatLine(msg);
+      break;
+    case "file":
+      addFileLine(msg);
       break;
     case "error":
       addSystemLine(`Error: ${msg.message}`);
@@ -129,7 +136,8 @@ function addSystemLine(text) {
   appendMessage(li);
 }
 
-function addChatLine({ from, text, ts }) {
+/** Creates a message item with the author and time line filled in. */
+function messageItem(from, ts) {
   const li = document.createElement("li");
   li.className = "chat";
 
@@ -141,13 +149,67 @@ function addChatLine({ from, text, ts }) {
   const time = document.createElement("time");
   time.textContent = new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   meta.append(author, time);
+  li.append(meta);
+  return li;
+}
 
+function addChatLine({ from, text, ts }) {
+  const li = messageItem(from, ts);
   const body = document.createElement("div");
   body.className = "text";
   body.textContent = text; // textContent, never innerHTML: no HTML injection
-
-  li.append(meta, body);
+  li.append(body);
   appendMessage(li);
+}
+
+function addFileLine({ from, file, ts }) {
+  const li = messageItem(from, ts);
+  const stick = isScrolledToBottom();
+  // Media changes height once it loads; stay at the bottom if we were there.
+  const keepScrolled = () => { if (stick) messagesEl.scrollTop = messagesEl.scrollHeight; };
+
+  if (file.kind === "image") {
+    const link = document.createElement("a");
+    link.href = file.url;
+    link.target = "_blank";
+    const img = document.createElement("img");
+    img.src = file.url;
+    img.alt = file.name;
+    img.className = "media";
+    img.onload = keepScrolled;
+    link.append(img);
+    li.append(link);
+  } else if (file.kind === "video" || file.kind === "audio") {
+    const media = document.createElement(file.kind);
+    media.src = file.url;
+    media.controls = true;
+    media.preload = "metadata";
+    media.className = "media";
+    media.onloadedmetadata = keepScrolled;
+    li.append(media);
+  }
+
+  const card = document.createElement("div");
+  card.className = "file-card";
+  const link = document.createElement("a");
+  link.href = file.url;
+  link.textContent = file.name;
+  if (file.kind === "other") link.download = file.name;
+  else link.target = "_blank";
+  const size = document.createElement("span");
+  size.className = "size";
+  size.textContent = formatSize(file.size);
+  card.append(link, size);
+  li.append(card);
+
+  appendMessage(li);
+}
+
+function formatSize(bytes) {
+  const units = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
+  return `${bytes.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
 function renderMembers() {
@@ -169,6 +231,111 @@ $("composer").onsubmit = (e) => {
   if (!text) return;
   if (send({ type: "chat", text })) input.value = "";
 };
+
+// ------------------------------------------------------------- uploads
+
+function uploadFile(file) {
+  if (!myToken || !ws || ws.readyState !== WebSocket.OPEN) {
+    addSystemLine(`Can't upload ${file.name}: not connected`);
+    return;
+  }
+  if (file.size === 0) {
+    addSystemLine(`Can't upload ${file.name}: the file is empty`);
+    return;
+  }
+  if (maxUploadBytes && file.size > maxUploadBytes) {
+    addSystemLine(`Can't upload ${file.name}: it is ${formatSize(file.size)}, ` +
+                  `the limit is ${formatSize(maxUploadBytes)}`);
+    return;
+  }
+
+  // A progress line that goes away when the upload ends. The file itself
+  // appears in the chat when the server announces it to everyone.
+  const li = document.createElement("li");
+  li.className = "system upload";
+  const label = document.createElement("span");
+  const cancel = document.createElement("button");
+  cancel.textContent = "Cancel";
+  cancel.className = "link-button";
+  li.append(label, cancel);
+  appendMessage(li);
+
+  const form = new FormData();
+  form.append("file", file);
+
+  // XMLHttpRequest rather than fetch, because it reports upload progress.
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", `/api/rooms/${encodeURIComponent(room)}/files`);
+  xhr.setRequestHeader("X-Member-Token", myToken);
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable) {
+      label.textContent = `Uploading ${file.name}… ${Math.floor((e.loaded / e.total) * 100)}%`;
+    }
+  };
+  xhr.onload = () => {
+    li.remove();
+    if (xhr.status !== 200) {
+      addSystemLine(`Upload of ${file.name} failed: ${xhr.responseText || xhr.status}`);
+    }
+  };
+  xhr.onerror = () => {
+    li.remove();
+    addSystemLine(`Upload of ${file.name} failed: network error`);
+  };
+  xhr.onabort = () => {
+    li.remove();
+    addSystemLine(`Upload of ${file.name} cancelled`);
+  };
+  cancel.onclick = () => xhr.abort();
+
+  label.textContent = `Uploading ${file.name}… 0%`;
+  xhr.send(form);
+}
+
+function uploadFiles(files) {
+  for (const file of files) uploadFile(file);
+}
+
+// The + button.
+const fileInput = $("file-input");
+$("attach").onclick = () => fileInput.click();
+fileInput.onchange = () => {
+  uploadFiles(fileInput.files);
+  fileInput.value = ""; // so picking the same file again still triggers
+};
+
+// Pasting files (e.g. a screenshot) into the message box.
+input.addEventListener("paste", (e) => {
+  if (e.clipboardData.files.length > 0) {
+    e.preventDefault();
+    uploadFiles(e.clipboardData.files);
+  }
+});
+
+// Dragging files anywhere onto the page.
+const overlay = $("drop-overlay");
+let dragDepth = 0; // dragenter/dragleave fire for every child element
+const isFileDrag = (e) => e.dataTransfer && e.dataTransfer.types.includes("Files");
+
+document.addEventListener("dragenter", (e) => {
+  if (!isFileDrag(e)) return;
+  dragDepth++;
+  overlay.hidden = false;
+});
+document.addEventListener("dragleave", (e) => {
+  if (!isFileDrag(e)) return;
+  if (--dragDepth <= 0) { dragDepth = 0; overlay.hidden = true; }
+});
+document.addEventListener("dragover", (e) => {
+  if (isFileDrag(e)) e.preventDefault(); // allows dropping
+});
+document.addEventListener("drop", (e) => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  overlay.hidden = true;
+  uploadFiles(e.dataTransfer.files);
+});
 
 // --------------------------------------------------------------- misc
 

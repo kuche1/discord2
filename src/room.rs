@@ -24,7 +24,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::is_valid_room_name;
+use crate::{AppState, files::FileInfo, is_valid_room_name};
 
 pub type MemberId = u64;
 
@@ -36,7 +36,7 @@ const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024;
 const OUTGOING_QUEUE: usize = 256;
 
 #[derive(Default)]
-pub struct AppState {
+pub struct Rooms {
     rooms: Mutex<HashMap<String, Room>>,
     next_id: AtomicU64,
 }
@@ -48,6 +48,9 @@ struct Room {
 
 struct Member {
     name: String,
+    /// Secret given only to this member; proves who they are on HTTP
+    /// requests such as file uploads.
+    token: String,
     tx: mpsc::Sender<Utf8Bytes>,
 }
 
@@ -64,7 +67,10 @@ enum ServerMsg<'a> {
     /// Sent once to a member right after they connect. `members` includes them.
     Welcome {
         you: &'a MemberInfo,
+        /// Secret for HTTP requests on this member's behalf (e.g. uploads).
+        token: &'a str,
         members: Vec<MemberInfo>,
+        max_upload_bytes: u64,
     },
     Joined {
         member: &'a MemberInfo,
@@ -76,6 +82,11 @@ enum ServerMsg<'a> {
         from: &'a MemberInfo,
         text: &'a str,
         /// Unix time in milliseconds, set by the server.
+        ts: u64,
+    },
+    File {
+        from: &'a MemberInfo,
+        file: &'a FileInfo,
         ts: u64,
     },
     Error {
@@ -117,8 +128,14 @@ impl Member {
     }
 }
 
-impl AppState {
-    fn join(&self, room_name: &str, name: String, tx: mpsc::Sender<Utf8Bytes>) -> MemberInfo {
+impl Rooms {
+    fn join(
+        &self,
+        room_name: &str,
+        name: String,
+        tx: mpsc::Sender<Utf8Bytes>,
+        max_upload_bytes: u64,
+    ) -> MemberInfo {
         let me = MemberInfo {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             name,
@@ -128,8 +145,10 @@ impl AppState {
 
         room.broadcast(&ServerMsg::Joined { member: &me }, None);
 
+        let token = uuid::Uuid::new_v4().simple().to_string();
         let member = Member {
             name: me.name.clone(),
+            token: token.clone(),
             tx,
         };
         room.members.insert(me.id, member);
@@ -143,7 +162,13 @@ impl AppState {
             })
             .collect();
         members.sort_by_key(|m| m.id);
-        room.members[&me.id].send(me.id, encode(&ServerMsg::Welcome { you: &me, members }));
+        let welcome = ServerMsg::Welcome {
+            you: &me,
+            token: &token,
+            members,
+            max_upload_bytes,
+        };
+        room.members[&me.id].send(me.id, encode(&welcome));
 
         tracing::info!(room = room_name, member = me.id, name = %me.name, "joined");
         me
@@ -162,6 +187,35 @@ impl AppState {
         if room.members.is_empty() {
             rooms.remove(room_name);
             tracing::info!(room = room_name, "room empty, removed");
+        }
+    }
+
+    /// Finds the connected member of `room_name` that holds `token`.
+    pub fn member_by_token(&self, room_name: &str, token: &str) -> Option<MemberInfo> {
+        if token.is_empty() {
+            return None;
+        }
+        let rooms = self.rooms.lock().unwrap();
+        let room = rooms.get(room_name)?;
+        room.members
+            .iter()
+            .find(|(_, m)| m.token == token)
+            .map(|(&id, m)| MemberInfo {
+                id,
+                name: m.name.clone(),
+            })
+    }
+
+    /// Tells everyone in the room that `from` shared a file.
+    pub fn broadcast_file(&self, room_name: &str, from: &MemberInfo, file: &FileInfo) {
+        let rooms = self.rooms.lock().unwrap();
+        if let Some(room) = rooms.get(room_name) {
+            let msg = ServerMsg::File {
+                from,
+                file,
+                ts: now_millis(),
+            };
+            room.broadcast(&msg, None);
         }
     }
 
@@ -246,7 +300,7 @@ pub async fn ws_handler(
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, room: String, name: String) {
     let (tx, mut rx) = mpsc::channel(OUTGOING_QUEUE);
-    let me = state.join(&room, name, tx);
+    let me = state.rooms.join(&room, name, tx, state.max_upload_bytes);
 
     loop {
         tokio::select! {
@@ -259,14 +313,14 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, room: String
                 None => break,
             },
             incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Text(text))) => state.handle_client_text(&room, &me, &text),
+                Some(Ok(Message::Text(text))) => state.rooms.handle_client_text(&room, &me, &text),
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {} // ping/pong handled by axum; binary ignored
             },
         }
     }
 
-    state.leave(&room, me.id);
+    state.rooms.leave(&room, me.id);
 }
 
 #[cfg(test)]

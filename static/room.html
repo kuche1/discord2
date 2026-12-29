@@ -19,8 +19,11 @@
     <main>
       <ol id="messages"></ol>
       <form id="composer">
-        <input id="message-input" placeholder="Message" autocomplete="off" maxlength="2000">
+        <button type="button" id="attach" title="Upload file(s)">+</button>
+        <input type="file" id="file-input" multiple hidden>
+        <input id="message-input" placeholder="Message (drop or paste file(s) to upload)" autocomplete="off" maxlength="2000">
       </form>
+      <div id="drop-overlay" hidden>Drop files to upload</div>
     </main>
     <aside>
       <h2>Online — <span id="member-count">0</span></h2>
