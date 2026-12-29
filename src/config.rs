@@ -341,13 +341,13 @@ relayed.",
     Setting {
         section: "turn",
         key: "relay_port_max",
-        default: "49169",
+        default: "49259",
         about: "Last of the UDP ports used for relays.",
     },
     Setting {
         section: "turn",
         key: "max_allocations_per_client",
-        default: "3",
+        default: "10",
         about: "Most relays one client (IP address) may have at once. Relays are only
 used for connections that fail without one; each screen being watched
 and each person in voice chat with them can then take one.",
