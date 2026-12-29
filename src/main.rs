@@ -1,7 +1,8 @@
+mod config;
 mod files;
 mod room;
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
 use axum::{
     Router,
@@ -27,30 +28,67 @@ pub struct AppState {
     pub max_upload_bytes: u64,
 }
 
+const USAGE: &str = "\
+Usage: discord2 <server_data>
+
+  <server_data>  Folder for the server's data: config.toml, uploads, ...
+                 Created if it does not exist.";
+
+/// Reads the single required `<server_data>` argument.
+fn parse_args() -> Result<PathBuf, String> {
+    let mut args = std::env::args_os().skip(1);
+    let (Some(first), None) = (args.next(), args.next()) else {
+        return Err(USAGE.into());
+    };
+    if first == "-h" || first == "--help" {
+        return Err(USAGE.into());
+    }
+    Ok(PathBuf::from(first))
+}
+
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
+    let data_dir = match parse_args() {
+        Ok(dir) => dir,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&data_dir) {
+        eprintln!("error: could not create {}: {e}", data_dir.display());
+        return ExitCode::FAILURE;
+    }
+
+    // Logging is configured by the config file, so config errors go to stderr.
+    let loaded = match config::load(&data_dir) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config = loaded.config;
+
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "discord2=debug,tower_http=info".into()),
-        )
+        .with_env_filter(tracing_subscriber::EnvFilter::new(&config.log.level))
         .init();
 
-    let addr: SocketAddr = std::env::var("BIND")
-        .unwrap_or_else(|_| "0.0.0.0:8080".into())
-        .parse()
-        .expect("BIND must be a valid socket address, e.g. 0.0.0.0:8080");
+    if loaded.created {
+        tracing::info!("created {} with default settings", loaded.path.display());
+    }
+    for key in &loaded.added {
+        tracing::info!("added missing setting {key} to {}", loaded.path.display());
+    }
 
-    let upload_dir =
-        PathBuf::from(std::env::var("UPLOAD_DIR").unwrap_or_else(|_| "server_data/uploads".into()));
-    let max_upload_mb: u64 = std::env::var("MAX_UPLOAD_MB")
-        .unwrap_or_else(|_| "100".into())
-        .parse()
-        .expect("MAX_UPLOAD_MB must be a whole number");
-    tokio::fs::create_dir_all(&upload_dir)
-        .await
-        .expect("could not create the upload directory");
+    let upload_dir = data_dir.join("uploads");
+    if let Err(e) = tokio::fs::create_dir_all(&upload_dir).await {
+        tracing::error!("could not create {}: {e}", upload_dir.display());
+        return ExitCode::FAILURE;
+    }
 
+    let addr = config.server.bind;
+    let max_upload_mb = config.uploads.max_file_size_mb;
     let state = Arc::new(AppState {
         rooms: room::Rooms::default(),
         upload_dir,
@@ -79,9 +117,19 @@ async fn main() {
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::error!("could not listen on {addr}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     tracing::info!("listening on http://{addr} (max upload {max_upload_mb} MiB)");
-    axum::serve(listener, app).await.unwrap();
+    if let Err(e) = axum::serve(listener, app).await {
+        tracing::error!("server error: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 /// Serves the room page for a valid room name. The page reads the room

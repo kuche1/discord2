@@ -1,7 +1,10 @@
 # discord2
 
-Start the server with
+Start the server with:
 
 ```
-BIND=0.0.0.0:3000 cargo run
+cargo run -- ./server_data
 ```
+
+A config file with all available settings will be created in that folder.
+All server data will be kept in that folder.
