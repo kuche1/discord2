@@ -13,6 +13,7 @@ let ws = null;
 let myId = null;
 let myToken = null;        // secret for uploads, given by the server on join
 let maxUploadBytes = 0;
+let lastMessageId = 0;     // newest stored message shown, to skip repeats after a reconnect
 const members = new Map(); // id -> { id, name, sharing }
 
 $("room-title").textContent = "#" + room;
@@ -83,10 +84,13 @@ function handle(msg) {
       myId = msg.you.id;
       myToken = msg.token;
       maxUploadBytes = msg.max_upload_bytes;
+      input.maxLength = msg.max_message_chars;
       members.clear();
       for (const m of msg.members) members.set(m.id, m);
       renderMembers();
       screenOnWelcome(msg.stun_servers);
+      // On a reconnect, only show what was sent while we were away.
+      for (const m of msg.history) if (m.id > lastMessageId) addMessage(m, null);
       addSystemLine(`You joined as ${msg.you.name}`);
       break;
     case "joined":
@@ -116,11 +120,8 @@ function handle(msg) {
     case "signal":
       screenOnSignal(msg.from, msg.data);
       break;
-    case "chat":
-      addChatLine(msg);
-      break;
-    case "file":
-      addFileLine(msg);
+    case "message":
+      addMessage(msg.message, msg.author_member);
       break;
     case "error":
       addSystemLine(`Error: ${msg.message}`);
@@ -153,25 +154,44 @@ function addSystemLine(text) {
   appendMessage(li);
 }
 
+/**
+ * Shows a stored message. `authorMember` is the sender's connection id for
+ * live messages (to highlight my own), or null for history.
+ */
+function addMessage(message, authorMember) {
+  lastMessageId = Math.max(lastMessageId, message.id);
+  if (message.kind === "chat") addChatLine(message, authorMember);
+  else if (message.kind === "file") addFileLine(message, authorMember);
+}
+
 /** Creates a message item with the author and time line filled in. */
-function messageItem(from, ts) {
+function messageItem(authorName, authorMember, sentAt) {
   const li = document.createElement("li");
   li.className = "chat";
 
   const meta = document.createElement("div");
   meta.className = "meta";
   const author = document.createElement("span");
-  author.className = "author" + (from.id === myId ? " me" : "");
-  author.textContent = from.name;
+  author.className = "author" + (authorMember !== null && authorMember === myId ? " me" : "");
+  author.textContent = authorName;
   const time = document.createElement("time");
-  time.textContent = new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  time.textContent = formatTime(sentAt);
+  time.title = new Date(sentAt).toLocaleString();
   meta.append(author, time);
   li.append(meta);
   return li;
 }
 
-function addChatLine({ from, text, ts }) {
-  const li = messageItem(from, ts);
+/** "14:05" for today, "28 Dec 14:05" for earlier days. */
+function formatTime(ms) {
+  const date = new Date(ms);
+  const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (date.toDateString() === new Date().toDateString()) return time;
+  return date.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + time;
+}
+
+function addChatLine({ author, text, sent_at }, authorMember) {
+  const li = messageItem(author, authorMember, sent_at);
   const body = document.createElement("div");
   body.className = "text";
   body.textContent = text; // textContent, never innerHTML: no HTML injection
@@ -179,8 +199,8 @@ function addChatLine({ from, text, ts }) {
   appendMessage(li);
 }
 
-function addFileLine({ from, file, ts }) {
-  const li = messageItem(from, ts);
+function addFileLine({ author, file, sent_at }, authorMember) {
+  const li = messageItem(author, authorMember, sent_at);
   const stick = isScrolledToBottom();
   // Media changes height once it loads; stay at the bottom if we were there.
   const keepScrolled = () => { if (stick) messagesEl.scrollTop = messagesEl.scrollHeight; };

@@ -63,6 +63,12 @@ const SETTINGS: &[Setting] = &[
 runs on the same machine)."#,
     },
     Setting {
+        section: "chat",
+        key: "max_message_chars",
+        default: "2000",
+        about: "Longest chat message, in characters. Must be between 1 and 100000.",
+    },
+    Setting {
         section: "uploads",
         key: "max_file_size_mb",
         default: "100",
@@ -137,6 +143,7 @@ fn defaults_file() -> String {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
+    pub chat: ChatConfig,
     pub uploads: UploadsConfig,
     pub webrtc: WebrtcConfig,
     pub log: LogConfig,
@@ -152,6 +159,12 @@ pub struct WebrtcConfig {
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub bind: SocketAddr,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatConfig {
+    pub max_message_chars: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,6 +378,9 @@ fn resolve(doc: &DocumentMut) -> Result<(Config, Vec<String>), String> {
 
     let config: Config = toml_edit::de::from_document(values).map_err(|e| e.to_string())?;
 
+    if !(1..=100_000).contains(&config.chat.max_message_chars) {
+        return Err("chat.max_message_chars must be between 1 and 100000".into());
+    }
     if config.uploads.max_file_size_mb == 0 {
         return Err("uploads.max_file_size_mb must be at least 1".into());
     }
@@ -496,6 +512,8 @@ mod tests {
         assert!(check("uploads.max_file_size_mb = -5").contains("max_file_size_mb"));
         assert!(check("uploads.max_file_size_mb = \"big\"").contains("max_file_size_mb"));
         assert!(check("log.level = \"discord2=loud\"").contains("log.level"));
+        assert!(check("chat.max_message_chars = 0").contains("max_message_chars"));
+        assert!(check("chat.max_message_chars = 100001").contains("max_message_chars"));
         assert!(check("webrtc.stun_servers = [\"http://x\"]").contains("stun_servers"));
         assert!(check("webrtc.stun_servers = \"stun:x\"").contains("stun_servers"));
         resolve(&doc("webrtc.stun_servers = []")).unwrap();

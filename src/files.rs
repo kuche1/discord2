@@ -1,7 +1,7 @@
 //! File upload and download.
 //!
-//! Each upload is stored under a random id as two files in the upload
-//! directory: `<id>` (the bytes) and `<id>.json` (its [`FileInfo`]). The
+//! Each upload is stored under a random id in the upload directory; its
+//! details (name, size, type, upload time) are kept in the database. The
 //! original file name is only kept as metadata, never used as a path.
 //!
 //! Uploaded files come from untrusted users and are served from our own
@@ -19,7 +19,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -47,7 +47,7 @@ const INLINE_TYPES: &[(&str, FileKind)] = &[
     ("audio/mp4", FileKind::Audio),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileKind {
     Image,
@@ -57,7 +57,7 @@ pub enum FileKind {
     Other,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct FileInfo {
     pub id: String,
     pub name: String,
@@ -65,6 +65,18 @@ pub struct FileInfo {
     pub mime: String,
     pub kind: FileKind,
     pub url: String,
+}
+
+/// Builds a [`FileInfo`] from what is stored; `kind` and `url` are derived.
+pub fn file_info(id: String, name: String, size: u64, mime: String) -> FileInfo {
+    FileInfo {
+        url: format!("/files/{id}/{}", percent_encode(&name)),
+        kind: kind_of(&mime),
+        id,
+        name,
+        size,
+        mime,
+    }
 }
 
 /// `POST /api/rooms/{room}/files`: multipart upload with a `file` field.
@@ -115,24 +127,14 @@ pub async fn upload(
         .first_or_octet_stream()
         .essence_str()
         .to_owned();
-    let info = FileInfo {
-        url: format!("/files/{id}/{}", percent_encode(&name)),
-        kind: kind_of(&mime),
-        id,
-        name,
-        size,
-        mime,
-    };
+    let info = file_info(id, name, size, mime);
 
-    let meta = serde_json::to_vec(&info).expect("FileInfo always serializes");
-    if let Err(e) = tokio::fs::write(meta_path(&state, &info.id), meta).await {
-        tracing::error!("failed to write file metadata: {e}");
+    if let Err(e) = state.rooms.post_file(&room, &uploader, &info) {
+        tracing::error!("failed to record upload: {e}");
         let _ = tokio::fs::remove_file(&data_path).await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-
     tracing::info!(room, member = uploader.id, file = info.id, size, name = %info.name, "uploaded");
-    state.rooms.broadcast_file(&room, &uploader, &info);
     Json(info).into_response()
 }
 
@@ -170,15 +172,13 @@ pub async fn download(
     if !is_valid_file_id(&id) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let info: FileInfo = match tokio::fs::read(meta_path(&state, &id)).await {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(info) => info,
-            Err(e) => {
-                tracing::error!(file = id, "corrupt file metadata: {e}");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        },
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    let info = match state.db.file(&id) {
+        Ok(Some(info)) => info,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!(file = id, "failed to look up file: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     };
 
     // ServeFile handles Range requests (seeking in videos) and caching headers.
@@ -222,10 +222,6 @@ pub async fn download(
         HeaderValue::from_static("private, max-age=31536000, immutable"),
     );
     response
-}
-
-fn meta_path(state: &AppState, id: &str) -> std::path::PathBuf {
-    state.upload_dir.join(format!("{id}.json"))
 }
 
 fn kind_of(mime: &str) -> FileKind {

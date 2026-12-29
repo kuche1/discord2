@@ -30,22 +30,32 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::{AppState, files::FileInfo, is_valid_room_name};
+use crate::{
+    AppState,
+    db::{Db, StoredMessage},
+    files::FileInfo,
+    is_valid_room_name,
+};
 
 pub type MemberId = u64;
 
 const MAX_NAME_CHARS: usize = 32;
-const MAX_CHAT_CHARS: usize = 2000;
+/// How many of the newest messages a member gets when joining.
+const HISTORY_ON_JOIN: usize = 50;
 /// Large enough for WebRTC session descriptions, which can be several KiB.
-const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
+/// Raised automatically if the chat message limit needs more.
+const MIN_WS_MESSAGE_BYTES: usize = 64 * 1024;
 /// Messages queued for one member before we start dropping them for that
 /// member (protects the server from a client that stops reading).
 const OUTGOING_QUEUE: usize = 256;
 
-#[derive(Default)]
+/// The rooms people are connected to right now. Rooms with nobody in them
+/// are not kept in memory; their history lives in the database.
 pub struct Rooms {
     rooms: Mutex<HashMap<String, Room>>,
     next_id: AtomicU64,
+    db: Arc<Db>,
+    max_message_chars: usize,
 }
 
 #[derive(Default)]
@@ -94,6 +104,9 @@ enum ServerMsg<'a> {
         /// Secret for HTTP requests on this member's behalf (e.g. uploads).
         token: &'a str,
         members: Vec<MemberState>,
+        /// The newest messages of the room, oldest first.
+        history: Vec<StoredMessage>,
+        max_message_chars: usize,
         max_upload_bytes: u64,
         stun_servers: &'a [String],
     },
@@ -103,16 +116,11 @@ enum ServerMsg<'a> {
     Left {
         id: MemberId,
     },
-    Chat {
-        from: &'a MemberInfo,
-        text: &'a str,
-        /// Unix time in milliseconds, set by the server.
-        ts: u64,
-    },
-    File {
-        from: &'a MemberInfo,
-        file: &'a FileInfo,
-        ts: u64,
+    /// A new chat message or shared file, already stored.
+    Message {
+        message: &'a StoredMessage,
+        /// The connected member who sent it (history entries don't have one).
+        author_member: MemberId,
     },
     /// A member started or stopped sharing their screen.
     Sharing {
@@ -175,6 +183,21 @@ impl Member {
 }
 
 impl Rooms {
+    pub fn new(db: Arc<Db>, max_message_chars: usize) -> Rooms {
+        Rooms {
+            rooms: Mutex::default(),
+            next_id: AtomicU64::new(0),
+            db,
+            max_message_chars,
+        }
+    }
+
+    /// Largest WebSocket message we accept: room for the longest chat
+    /// message (up to 4 bytes per character, plus JSON) or a WebRTC signal.
+    fn max_ws_message_bytes(&self) -> usize {
+        MIN_WS_MESSAGE_BYTES.max(self.max_message_chars * 4 + 1024)
+    }
+
     fn join(
         &self,
         room_name: &str,
@@ -210,10 +233,19 @@ impl Rooms {
             })
             .collect();
         members.sort_by_key(|m| m.id);
+        let history = self
+            .db
+            .recent_messages(room_name, HISTORY_ON_JOIN)
+            .unwrap_or_else(|e| {
+                tracing::error!(room = room_name, "failed to load history: {e}");
+                Vec::new()
+            });
         let welcome = ServerMsg::Welcome {
             you: &me,
             token: &token,
             members,
+            history,
+            max_message_chars: self.max_message_chars,
             max_upload_bytes: settings.max_upload_bytes,
             stun_servers: settings.stun_servers,
         };
@@ -255,17 +287,29 @@ impl Rooms {
             })
     }
 
-    /// Tells everyone in the room that `from` shared a file.
-    pub fn broadcast_file(&self, room_name: &str, from: &MemberInfo, file: &FileInfo) {
+    /// Stores the message sharing an uploaded file and sends it to everyone
+    /// in the room.
+    pub fn post_file(
+        &self,
+        room_name: &str,
+        from: &MemberInfo,
+        file: &FileInfo,
+    ) -> rusqlite::Result<()> {
+        // Held while storing, so messages reach everyone in the order of their ids.
         let rooms = self.rooms.lock().unwrap();
+        let message = self
+            .db
+            .add_file(room_name, &from.name, file, now_millis())?;
         if let Some(room) = rooms.get(room_name) {
-            let msg = ServerMsg::File {
-                from,
-                file,
-                ts: now_millis(),
-            };
-            room.broadcast(&msg, None);
+            room.broadcast(
+                &ServerMsg::Message {
+                    message: &message,
+                    author_member: from.id,
+                },
+                None,
+            );
         }
+        Ok(())
     }
 
     fn handle_client_text(&self, room_name: &str, me: &MemberInfo, raw: &str) {
@@ -290,15 +334,23 @@ impl Rooms {
                 if text.is_empty() {
                     return;
                 }
-                if text.chars().count() > MAX_CHAT_CHARS {
+                if text.chars().count() > self.max_message_chars {
                     return reply_error(room, "message too long");
                 }
-                let chat = ServerMsg::Chat {
-                    from: me,
-                    text,
-                    ts: now_millis(),
+                let message = match self.db.add_chat(room_name, &me.name, text, now_millis()) {
+                    Ok(message) => message,
+                    Err(e) => {
+                        tracing::error!(room = room_name, "failed to store message: {e}");
+                        return reply_error(room, "could not save the message");
+                    }
                 };
-                room.broadcast(&chat, None);
+                room.broadcast(
+                    &ServerMsg::Message {
+                        message: &message,
+                        author_member: me.id,
+                    },
+                    None,
+                );
             }
             ClientMsg::Sharing { active } => {
                 let Some(member) = room.members.get_mut(&me.id) else {
@@ -367,7 +419,7 @@ pub async fn ws_handler(
         )
             .into_response();
     };
-    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+    ws.max_message_size(state.rooms.max_ws_message_bytes())
         .on_upgrade(move |socket| handle_socket(socket, state, room, name))
 }
 

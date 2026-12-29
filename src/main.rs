@@ -1,4 +1,5 @@
 mod config;
+mod db;
 mod files;
 mod room;
 
@@ -21,6 +22,7 @@ const STATIC_DIR: &str = "static";
 
 /// State shared by every request handler.
 pub struct AppState {
+    pub db: Arc<db::Db>,
     pub rooms: room::Rooms,
     /// Where uploaded files are stored.
     pub upload_dir: PathBuf,
@@ -94,8 +96,18 @@ async fn main() -> ExitCode {
 
     let addr = config.server.bind;
     let max_upload_mb = config.uploads.max_file_size_mb;
+    let db_path = data_dir.join("data.db");
+    let db = match db::Db::open(&db_path) {
+        Ok(db) => Arc::new(db),
+        Err(e) => {
+            tracing::error!("could not open the database {}: {e}", db_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
     let state = Arc::new(AppState {
-        rooms: room::Rooms::default(),
+        rooms: room::Rooms::new(db.clone(), config.chat.max_message_chars),
+        db,
         upload_dir,
         max_upload_bytes: max_upload_mb * 1024 * 1024,
         stun_servers: config.webrtc.stun_servers.clone(),
