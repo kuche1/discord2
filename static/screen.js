@@ -50,18 +50,49 @@ function explainCannotShare() {
 
 // ------------------------------------------------------------- sharing
 
+// The sound of what is shared, where the browser can: Chrome and Edge share
+// a tab's sound, and on Windows the whole computer's when sharing a screen
+// or window. Firefox and Safari share no sound at all.
+const SCREEN_AUDIO = {
+  // Played as it is: voice processing would make music and games sound bad.
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: false,
+  // Leave this page's own sound (the voice chat) out of the computer's
+  // sound, or the others would hear themselves.
+  restrictOwnAudio: true,
+};
+
 async function startSharing() {
   try {
-    localStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+    localStream = await navigator.mediaDevices.getDisplayMedia({
+      video: true,
+      audio: SCREEN_AUDIO,
+      systemAudio: "include", // offer the computer's sound for a whole screen
+      windowAudio: "system",  // and for a window
+    });
   } catch (e) {
     if (e.name !== "NotAllowedError") addSystemLine(`Could not share your screen: ${e.message}`);
     return; // NotAllowedError: the user closed the picker
   }
   // The browser's own "Stop sharing" bar ends the video track.
   localStream.getVideoTracks()[0].addEventListener("ended", stopSharing);
+  for (const track of localStream.getAudioTracks()) track.contentHint = "music";
+  if (localStream.getAudioTracks().length === 0) explainNoSound();
   send({ type: "sharing", active: true });
   updateShareButton();
   renderStreams();
+}
+
+function explainNoSound() {
+  if (navigator.userAgentData) { // Chrome, Edge and the like
+    addSystemLine(
+      `Your screen is shared without sound. To share sound too, pick a browser tab with ` +
+      `"Also share tab audio" on, or on Windows the entire screen with "Also share system audio" on.`
+    );
+  } else {
+    addSystemLine("Your screen is shared without sound: this browser can't share sound. Chrome and Edge can.");
+  }
 }
 
 function stopSharing() {
@@ -239,14 +270,14 @@ function renderStreams() {
 
   if (localStream) {
     keys.add("local");
-    tiles.push(streamTile("local", "Your screen", localStream, true, [["Stop sharing", stopSharing]]));
+    tiles.push(streamTile("local", "Your screen" + noSound(localStream), localStream, true, [["Stop sharing", stopSharing]]));
   }
   for (const m of members.values()) {
     if (!m.sharing || m.id === myId) continue;
     const entry = incoming.get(m.id);
     if (entry) {
       keys.add(m.id);
-      const title = entry.stream ? `${m.name}'s screen` : `Connecting to ${m.name}'s screen…`;
+      const title = entry.stream ? `${m.name}'s screen${noSound(entry.stream)}` : `Connecting to ${m.name}'s screen…`;
       tiles.push(streamTile(m.id, title, entry.stream, false, [["Stop watching", () => stopWatching(m.id)]]));
     } else {
       tiles.push(streamTile(null, `${m.name} is sharing their screen`, null, false, [["Watch", () => watch(m.id)]]));
@@ -256,6 +287,10 @@ function renderStreams() {
   for (const key of videoEls.keys()) if (!keys.has(key)) videoEls.delete(key);
   streamsEl.replaceChildren(...tiles);
   streamsEl.hidden = tiles.length === 0;
+}
+
+function noSound(stream) {
+  return stream.getAudioTracks().length ? "" : " (no sound)";
 }
 
 function streamTile(key, title, stream, isLocal, actions) {
