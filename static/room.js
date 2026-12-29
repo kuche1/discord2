@@ -49,7 +49,10 @@ $("change-name").onclick = askName;
 
 let reconnectTimer = null;
 
-function connect() {
+let joiningText = ""; // what the joining screen says during this attempt
+
+/** Connects to the room; `text` is shown until it is joined. */
+function connect(text = everJoined ? "Reconnecting…" : "Joining…") {
   clearTimeout(reconnectTimer);
   if (ws) {
     ws.onclose = null; // this close is intentional; don't auto-reconnect
@@ -64,7 +67,8 @@ function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const url = `${proto}//${location.host}/api/rooms/${encodeURIComponent(room)}/ws` +
               `?name=${encodeURIComponent(nickname)}`;
-  showJoining(everJoined ? "Reconnecting…" : "Joining…");
+  joiningText = text;
+  showJoining(text);
   const socket = new WebSocket(url);
   ws = socket;
 
@@ -81,8 +85,10 @@ function connect() {
       showJoining(`Couldn't join: ${notLetIn}. Trying again in 30 seconds…`, { failed: true });
       reconnectTimer = setTimeout(connect, 30000);
     } else {
-      showJoining("Connection lost, reconnecting…");
-      reconnectTimer = setTimeout(connect, 2000);
+      // The same text through every attempt until it's back.
+      const lost = "Connection lost, reconnecting…";
+      showJoining(lost);
+      reconnectTimer = setTimeout(() => connect(lost), 2000);
     }
   };
 }
@@ -110,7 +116,7 @@ function handle(msg) {
         });
         if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         socket.send(JSON.stringify({ type: "pay", pool: POOL_ID }));
-        showJoining(everJoined ? "Reconnecting…" : "Joining…");
+        showJoining(joiningText);
       })().catch((e) => {
         if (e.name !== "AbortError") showJoining(`Couldn't join: ${e.message}`, { failed: true });
       });
