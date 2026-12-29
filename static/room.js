@@ -398,12 +398,48 @@ function uploadFiles(files) {
   for (const file of files) uploadFile(file);
 }
 
+/** Zips a folder in the browser and uploads it as `<name>.zip`. */
+async function uploadFolder(name, getEntries) {
+  const zipName = `${name}.zip`;
+  const li = document.createElement("li");
+  li.className = "system upload";
+  li.textContent = `Preparing ${zipName}…`;
+  appendMessage(li);
+  try {
+    const entries = await getEntries();
+    const total = entries.reduce((sum, e) => sum + (e.file ? e.file.size : 0), 0);
+    // Rough check before reading everything (headers add a little).
+    if (maxUploadBytes && total > maxUploadBytes) {
+      throw new Error(`it is ${formatSize(total)}, the limit is ${formatSize(maxUploadBytes)}`);
+    }
+    const blob = await buildZip(entries, (done, all) => {
+      if (all > 0) li.textContent = `Preparing ${zipName}… ${Math.floor((done / all) * 100)}%`;
+    });
+    li.remove();
+    uploadFile(new File([blob], zipName, { type: "application/zip" }));
+  } catch (e) {
+    li.remove();
+    addSystemLine(`Can't upload ${zipName}: ${e.message}`);
+  }
+}
+
 // The + button.
 const fileInput = $("file-input");
 $("attach").onclick = () => fileInput.click();
 fileInput.onchange = () => {
   uploadFiles(fileInput.files);
   fileInput.value = ""; // so picking the same file again still triggers
+};
+
+// The folder button.
+const folderInput = $("folder-input");
+$("attach-folder").onclick = () => folderInput.click();
+folderInput.onchange = () => {
+  const files = Array.from(folderInput.files);
+  folderInput.value = "";
+  if (files.length === 0) return; // an empty folder: the browser gives us nothing
+  const name = files[0].webkitRelativePath.split("/")[0] || "folder";
+  uploadFolder(name, async () => entriesFromPickedFolder(files));
 };
 
 // Pasting files (e.g. a screenshot) into the message box.
@@ -436,7 +472,18 @@ document.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   overlay.hidden = true;
-  uploadFiles(e.dataTransfer.files);
+  // Folders can only be told apart from files through their entries, and
+  // those must be read now: the drop data is gone after this handler.
+  for (const item of e.dataTransfer.items) {
+    if (item.kind !== "file") continue;
+    const entry = item.webkitGetAsEntry ? item.webkitGetAsEntry() : null;
+    if (entry && entry.isDirectory) {
+      uploadFolder(entry.name, () => entriesFromDirectory(entry));
+    } else {
+      const file = item.getAsFile();
+      if (file) uploadFile(file);
+    }
+  }
 });
 
 // --------------------------------------------------------------- misc

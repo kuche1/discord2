@@ -152,8 +152,8 @@ button.unavailable { opacity: 0.5; }
 
 #composer { padding: 0 16px 16px; display: flex; gap: 8px; }
 #composer #message-input { flex: 1; min-width: 0; background: #383a40; border: 0; padding: 12px; }
-#attach { width: 44px; font-size: 22px; line-height: 1; padding: 0; background: #383a40; color: var(--muted); }
-#attach:hover { color: var(--text); }
+#attach, #attach-folder { width: 44px; font-size: 22px; line-height: 1; padding: 0; background: #383a40; color: var(--muted); }
+#attach:hover, #attach-folder:hover { color: var(--text); }
 
 .media {
   display: block;

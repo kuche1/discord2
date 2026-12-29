@@ -23,9 +23,11 @@
       <form id="composer">
         <button type="button" id="attach" title="Upload file(s)">+</button>
         <input type="file" id="file-input" multiple hidden>
+        <button type="button" id="attach-folder" title="Upload a folder (as .zip)">📁</button>
+        <input type="file" id="folder-input" webkitdirectory hidden>
         <input id="message-input" placeholder="Message (drop or paste file(s) to upload)" autocomplete="off">
       </form>
-      <div id="drop-overlay" hidden>Drop files to upload</div>
+      <div id="drop-overlay" hidden>Drop files or folders to upload</div>
     </main>
     <aside>
       <h2>Online — <span id="member-count">0</span></h2>
@@ -42,6 +44,7 @@
     </form>
   </dialog>
 
+  <script src="/static/zip.js"></script>
   <script src="/static/screen.js"></script>
   <script src="/static/room.js"></script>
 </body>
