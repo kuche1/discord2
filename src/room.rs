@@ -17,7 +17,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -60,6 +60,25 @@ const MIN_WS_MESSAGE_BYTES: usize = 64 * 1024;
 /// Messages queued for one member before we start dropping them for that
 /// member (protects the server from a client that stops reading).
 const OUTGOING_QUEUE: usize = 256;
+
+/// How often the server pings each WebSocket. Reverse proxies (lighttpd,
+/// nginx) close connections that are quiet for a while, often a minute;
+/// the pings (and the browser's answers) keep a quiet room's open.
+const PING_EVERY: Duration = Duration::from_secs(30);
+
+/// A connection we hear nothing from (not even answers to pings) for this
+/// long is gone, e.g. a laptop that went to sleep: the member is let go.
+const SILENT_LIMIT: Duration = Duration::from_secs(90);
+
+fn ping_timer() -> tokio::time::Interval {
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    timer
+}
+
+fn ping() -> Message {
+    Message::Ping(Default::default())
+}
 
 /// The rooms people are connected to right now. Rooms with nobody in them
 /// are not kept in memory; their history lives in the database.
@@ -754,6 +773,8 @@ async fn handle_socket(
     };
     let me = state.rooms.join(&room, name, tx, &settings, ip, pool);
 
+    let mut pings = ping_timer();
+    let mut last_heard = Instant::now();
     loop {
         tokio::select! {
             outgoing = rx.recv() => match outgoing {
@@ -764,11 +785,25 @@ async fn handle_socket(
                 }
                 None => break,
             },
-            incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Text(text))) => state.rooms.handle_client_text(&room, &me, &text),
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                Some(Ok(_)) => {} // ping/pong handled by axum; binary ignored
-            },
+            incoming = socket.recv() => {
+                if let Some(Ok(_)) = &incoming {
+                    last_heard = Instant::now();
+                }
+                match incoming {
+                    Some(Ok(Message::Text(text))) => state.rooms.handle_client_text(&room, &me, &text),
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {} // pongs; pings are answered by axum; binary ignored
+                }
+            }
+            _ = pings.tick() => {
+                if last_heard.elapsed() > SILENT_LIMIT {
+                    tracing::debug!(room, member = me.id, "connection went silent, letting go");
+                    break;
+                }
+                if socket.send(ping()).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 
@@ -784,12 +819,21 @@ async fn pay_join(socket: &mut WebSocket, challenges: &Challenges) -> Result<Str
         .send(Message::Text(msg))
         .await
         .map_err(|_| "disconnected")?;
+    // Pinged meanwhile too: filling the quota to pay can take a while.
+    let mut pings = ping_timer();
     let answer = tokio::time::timeout(JOIN_PAY_TIMEOUT, async {
         loop {
-            match socket.recv().await {
-                Some(Ok(Message::Text(text))) => return Some(text),
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
-                Some(Ok(_)) => {}
+            tokio::select! {
+                incoming = socket.recv() => match incoming {
+                    Some(Ok(Message::Text(text))) => return Some(text),
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                    Some(Ok(_)) => {}
+                },
+                _ = pings.tick() => {
+                    if socket.send(ping()).await.is_err() {
+                        return None;
+                    }
+                }
             }
         }
     })
